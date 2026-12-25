@@ -28,8 +28,8 @@ fn main() needs { std.sys.Clock, std.sys.Stdio } fails { cron.Error } {
         while jobs.due(now()) is .Some(run) {
             if jobs.task(run.job) is .Some(task) {
                 match task {
-                    .Backup => std.io.println("backing up"),
-                    .Report { to } => std.io.println("report for $to"),
+                    .Backup => std.sys.Stdio.eprintln("backing up"),
+                    .Report { to } => std.sys.Stdio.eprintln("report for $to"),
                 }
             }
         }
