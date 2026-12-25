@@ -1,0 +1,146 @@
+/// The runs of a schedule in a time zone.
+namespace cron
+
+/// The first run after `after`, in Unix seconds and UTC. `.None` when there is none before the
+/// year 10000.
+pub fn Schedule.next(s: Schedule, after: i64) -> Option<i64> {
+    if s.is_interval() { return next_interval(s, after) }
+    next_plain(s, after)
+}
+
+/// The last run before `before`, in Unix seconds and UTC.
+pub fn Schedule.prev(s: Schedule, before: i64) -> Option<i64> {
+    if s.is_interval() { return prev_interval(s, before) }
+    prev_plain(s, before)
+}
+
+/// Whether the schedule runs at `t`, to the second, in UTC.
+pub fn Schedule.matches(s: Schedule, t: i64) -> bool {
+    s.matches_in(t, Zone.utc())
+}
+
+/// Whether the schedule runs at `t`, to the second, with its fields read in local time.
+pub fn Schedule.matches_in(s: Schedule, t: i64, zone: Zone) -> bool {
+    if t < MIN_TIME || t > MAX_TIME { return false }
+    match s.next_in(t - 1, zone) {
+        .Some(run) => run == t,
+        .None => false,
+    }
+}
+
+/// The first run after `after`, with the fields read in the local time of `zone`. Both are in
+/// Unix seconds.
+///
+/// When clocks go forward over a run of a schedule that names particular hours, it runs once at
+/// the moment of the change. When they go back, such a schedule runs the first time only.
+/// Schedules for every hour follow the clock on the wall through both. An interval ignores zones.
+pub fn Schedule.next_in(s: Schedule, after: i64, zone: Zone) -> Option<i64> {
+    if s.is_interval() { return next_interval(s, after) }
+    if after >= MAX_TIME { return .None }
+    let begin = std.num.max(after, MIN_TIME - 1)
+    if !zone.has_summer_time() {
+        let offset = zone.base.to_i64()
+        let .Some(run) = next_plain(s, begin + offset) else { return .None }
+        return in_range(run - offset)
+    }
+    let once = names_hours(s)
+    let span = span_at(zone, begin)
+    let from = begin + span.offset
+    if once { from = std.num.max(from, span.start + span.before - 1) }
+    let .Some(run) = next_plain(s, from) else { return .None }
+    let whole = false
+    while true {
+        if run - span.offset < span.end { return in_range(run - span.offset) }
+        // Nothing left in this span. Once a whole span was empty, go to the days before `run`.
+        if whole && run - span.end > 4 * DAY {
+            span = span_at(zone, run - 2 * DAY)
+            continue
+        }
+        let at = span.end
+        let old = span.offset
+        span = span_at(zone, at)
+        whole = true
+        if span.offset > old {
+            if run < at + span.offset {
+                if once { return in_range(at) }
+                let .Some(later) = next_plain(s, at + span.offset - 1) else { return .None }
+                run = later
+            }
+        } else if !once {
+            let .Some(again) = next_plain(s, at + span.offset - 1) else { return .None }
+            run = again
+        }
+    }
+    .None
+}
+
+/// The last run before `before`, with the fields read in the local time of `zone`. It finds the
+/// same runs as [[Schedule.next_in]].
+pub fn Schedule.prev_in(s: Schedule, before: i64, zone: Zone) -> Option<i64> {
+    if s.is_interval() { return prev_interval(s, before) }
+    if before <= MIN_TIME { return .None }
+    let end = std.num.min(before, MAX_TIME + 1)
+    if !zone.has_summer_time() {
+        let offset = zone.base.to_i64()
+        let .Some(run) = prev_plain(s, end + offset) else { return .None }
+        return in_range(run - offset)
+    }
+    let once = names_hours(s)
+    let span = span_at(zone, end - 1)
+    let .Some(run) = prev_plain(s, end + span.offset) else { return .None }
+    let whole = false
+    while true {
+        let from = span.start + span.offset
+        if once { from = std.num.max(from, span.start + span.before) }
+        if run >= from { return in_range(run - span.offset) }
+        let at = span.start
+        let old = span.before
+        // The clocks went over this run, so it happened at the change.
+        if once && span.offset > old && run >= at + old { return in_range(at) }
+        if whole && at - run > 4 * DAY {
+            span = span_at(zone, run + 2 * DAY)
+            continue
+        }
+        span = span_at(zone, at - 1)
+        whole = true
+        let .Some(earlier) = prev_plain(s, at + old) else { return .None }
+        run = earlier
+    }
+    .None
+}
+
+@inline
+priv fn in_range(t: i64) -> Option<i64> {
+    if t < MIN_TIME || t > MAX_TIME { .None } else { .Some(t) }
+}
+
+/// A walk over runs, in order. It allocates nothing.
+pub struct Runs {
+    priv schedule: Schedule,
+    priv zone: Zone,
+    priv at: i64,
+}
+
+/// A walk over the runs after `after`, in UTC: `while runs.next() is .Some(t) { .. }`.
+pub fn Schedule.runs(s: Schedule, after: i64) -> Runs {
+    s.runs_in(after, Zone.utc())
+}
+
+/// The same with the fields read in the local time of `zone`.
+pub fn Schedule.runs_in(s: Schedule, after: i64, zone: Zone) -> Runs {
+    Runs { schedule: s, zone, at: after }
+}
+
+/// Moves to the next run.
+pub fn Runs.next(mut r: Runs) -> Option<i64> {
+    let run = r.schedule.next_in(r.at, r.zone)
+    if run is .Some(t) { r.at = t }
+    run
+}
+
+/// Moves to the run before.
+pub fn Runs.prev(mut r: Runs) -> Option<i64> {
+    let run = r.schedule.prev_in(r.at, r.zone)
+    if run is .Some(t) { r.at = t }
+    run
+}

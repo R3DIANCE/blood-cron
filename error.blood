@@ -1,0 +1,126 @@
+/// `Error`: what is wrong with an expression, and where.
+namespace cron
+
+/// The part of an expression an [[Error]] is about.
+@derive(Copy, Eq)
+pub enum Field {
+    Expression,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Month,
+    Weekday,
+    Zone,
+}
+
+/// The kinds of [[Error]].
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// There is nothing to read.
+    Empty,
+    /// The expression is longer than 1024 bytes.
+    TooLong,
+    /// An expression has five fields, or six with seconds.
+    FieldCount,
+    /// No macro has this name.
+    UnknownMacro,
+    /// `@reboot` is about the machine and not about time.
+    Reboot,
+    /// A value should be here.
+    MissingValue,
+    /// This character has no meaning here.
+    Unexpected,
+    /// Not the name of a month or weekday.
+    UnknownName,
+    /// The value is outside the range of the field.
+    OutOfRange,
+    /// A step must be 1 or more.
+    ZeroStep,
+    /// The step is longer than the field, so it would not do what it says.
+    LongStep,
+    /// `L` alone in the weekday field, which means different things in different programs.
+    LoneLast,
+    /// `@every` needs a length such as `90s` or `1h30m`.
+    BadInterval,
+    /// No month has the days that were asked for.
+    NeverRuns,
+    /// Not a POSIX time zone this package can read.
+    BadZone,
+}
+
+/// Why an expression was refused. `"$e"` is a sentence with the field, the column and the reason;
+/// [[Error.point]] also shows the place.
+@derive(Copy, Eq)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub field: Field,
+    /// The byte in the text where the problem starts, from 0.
+    pub at: u64,
+    /// The value that was refused, or the number of fields.
+    pub value: u64 = 0,
+}
+
+impl Show for Field {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Expression => "expression",
+            .Second => "second",
+            .Minute => "minute",
+            .Hour => "hour",
+            .Day => "day of month",
+            .Month => "month",
+            .Weekday => "day of week",
+            .Zone => "time zone",
+        })
+    }
+}
+
+/// The lowest and highest value of a field, as people write them.
+priv fn limits(f: Field) -> (u64, u64) {
+    match f {
+        .Hour => (0, 23),
+        .Day => (1, 31),
+        .Month => (1, 12),
+        .Weekday => (0, 7),
+        _ => (0, 59),
+    }
+}
+
+impl Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.field}, column ${x.at + 1}: ")
+        let (low, high) = limits(x.field)
+        s.push(match x.kind {
+            .Empty => "the expression is empty",
+            .TooLong => "the expression is longer than 1024 bytes",
+            .FieldCount => "expected 5 fields, or 6 with seconds first, but found ${x.value}",
+            .UnknownMacro => "unknown macro; use @yearly, @monthly, @weekly, @daily, @hourly or @every",
+            .Reboot => "@reboot is not a time; run the task when your program starts",
+            .MissingValue => "expected a value",
+            .Unexpected => "unexpected character",
+            .UnknownName => if x.field == .Month { "unknown name; months are JAN to DEC" } else { "unknown name; weekdays are SUN to SAT" },
+            .OutOfRange => "${x.value} is outside $low to $high",
+            .ZeroStep => "a step must be at least 1",
+            .LongStep => "a step of ${x.value} is longer than the whole field; use @every for a longer interval",
+            .LoneLast => "L needs a weekday, such as FRIL for the last Friday; for Saturday write SAT",
+            .BadInterval => "expected a length such as 90s or 1h30m, with d, h, m and s in that order",
+            .NeverRuns => "no month has such a day, so this would never run",
+            .BadZone => "expected a POSIX time zone such as CET-1CEST,M3.5.0,M10.5.0/3",
+        })
+    }
+}
+
+/// The text with a mark under the problem, and the reason on the next line.
+///
+/// ```text
+/// 0 25 * * *
+///   ^ hour, column 3: 25 is outside 0 to 23
+/// ```
+pub fn Error.point(e: Error, text: str) -> str {
+    let out = text.clone()
+    out.push("\n")
+    for _ in 0..e.at { out.push(" ") }
+    out.push("^ $e")
+    out
+}

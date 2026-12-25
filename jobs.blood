@@ -1,0 +1,415 @@
+/// `Jobs`: a queue of tasks that tells you what to run and when to wake up.
+namespace cron
+
+priv const NO_LIMIT: u32 = 0xffff_ffff
+/// `spot` of a job that is not waiting in the queue.
+priv const IDLE: u32 = 0xffff_ffff
+/// `spot` of a slot without a job.
+priv const FREE: u32 = 0xffff_fffe
+
+priv const PAUSED: u8 = 1
+priv const CATCH_UP: u8 = 2
+
+/// Names a job. A name whose job is gone never reaches a later one.
+@derive(Copy, Eq, Hash)
+pub struct Job {
+    priv slot: u32,
+    priv turn: u32,
+}
+
+/// How a job runs. Leave out what you do not need: `cron.Options { catch_up: true }`.
+@derive(Copy)
+pub struct Options {
+    /// The time zone the expression is read in.
+    pub zone: Zone = Zone.utc(),
+    /// What to do about several runs that were missed, because the program was busy or off.
+    /// `false` makes them one run for the latest; `true` gives every one, oldest first.
+    pub catch_up: bool = false,
+    /// Drops runs that would start more than this many seconds late. 0 never drops one.
+    pub max_late: u32 = 0,
+    /// Delays every run of the job by the same number of seconds, from 0 to this one, so jobs
+    /// for the same moment do not all start at once.
+    pub spread: u32 = 0,
+    /// Chooses the delay within `spread`: the same key always gives the same delay. With 0 it
+    /// depends on the order in which jobs are added.
+    pub key: u64 = 0,
+    /// Removes the job after this many runs. 0 is no limit.
+    pub limit: u32 = 0,
+}
+
+/// One run to do now.
+@derive(Copy, Eq)
+pub struct Run {
+    pub job: Job,
+    /// The time of the schedule this run is for, without the delay of [[Options]].
+    pub at: i64,
+    /// The oldest time it stands for. It is before `at` when missed runs were made into one.
+    pub since: i64,
+    /// Whether the job has no more runs. It is removed at the next call of [[Jobs.due]].
+    pub last: bool,
+}
+
+/// Everything about a job but its task: 72 bytes.
+@derive(Copy)
+priv struct Slot {
+    priv schedule: Schedule,
+    /// The next time of the schedule, without the delay.
+    priv at: i64,
+    priv turn: u32,
+    /// The place in the queue, or `IDLE` or `FREE`.
+    priv spot: u32,
+    /// Runs left, or `NO_LIMIT`. The next free slot when the slot is free.
+    priv left: u32,
+    priv delay: u32,
+    priv max_late: u32,
+    priv zone: u16,
+    priv flags: u8,
+}
+
+/// Tasks of type `T` with their schedules.
+///
+/// It never looks at a clock and never starts anything itself. Give it the time, in Unix
+/// seconds, and it hands you the runs that are due, earliest first. Adding, removing and running
+/// a job costs time in proportion to the logarithm of the number of jobs.
+pub struct Jobs<T> {
+    priv slots: Vec<Slot>,
+    priv tasks: Vec<Option<T>>,
+    /// A heap with four children to a node: when to wake, and for which slot.
+    priv wakes: Vec<i64>,
+    priv queue: Vec<u32>,
+    /// The distinct zones in use.
+    priv zones: Vec<Zone>,
+    priv free: u32,
+    priv count: u32,
+    /// The slot whose last run was handed out, or `IDLE`.
+    priv done: u32,
+}
+
+/// No jobs.
+pub fn Jobs.new<T>() -> Jobs<T> {
+    Jobs { slots: [], tasks: [], wakes: [], queue: [], zones: [], free: IDLE, count: 0, done: IDLE }
+}
+
+/// A key for [[Options]] made from a name.
+@overflow(wrap)
+pub fn key(name: str) -> u64 {
+    let b: [u8] = name
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.len() { h = (h ^ b[i].to_u64()) * 0x0000_0100_0000_01b3 }
+    if h == 0 { 1 } else { h }
+}
+
+/// A delay from 0 to `spread`, evenly spread over keys.
+@overflow(wrap)
+priv fn delay_for(key: u64, spread: u32) -> u32 {
+    let h = (key ^ (key >> 30)) * 0xbf58_476d_1ce4_e5b9
+    h = (h ^ (h >> 27)) * 0x94d0_49bb_1331_11eb
+    h ^= h >> 31
+    (h % (spread.to_u64() + 1)).to_u32()
+}
+
+/// Adds a task with a cron expression in UTC. Its first run is after `now`.
+pub fn Jobs.add<T: std.Storable>(mut j: Jobs<T>, text: str, move task: T, now: i64) -> Job fails { Error } {
+    let s = parse(text)?
+    j.add_with(s, move task, now, Options {})
+}
+
+/// Adds a task with a parsed schedule and options. Its first run is after `now`. An interval
+/// counts from `now`, unless [[Schedule.anchored]] gave it another start.
+pub fn Jobs.add_with<T: std.Storable>(mut j: Jobs<T>, schedule: Schedule, move task: T, now: i64, options: Options) -> Job {
+    j.finish()
+    let slot = j.free
+    let turn: u32 = 1
+    if slot == IDLE {
+        slot = j.slots.len().to_u32()
+        assert slot < FREE
+    } else {
+        turn = j.slots[slot.to_u64()].turn
+        j.free = j.slots[slot.to_u64()].left
+    }
+    let key = if options.key == 0 { (turn.to_u64() << 32) | slot.to_u64() } else { options.key }
+    let fresh = Slot {
+        schedule: started(schedule, now),
+        at: MAX_TIME,
+        turn,
+        spot: IDLE,
+        left: if options.limit == 0 { NO_LIMIT } else { options.limit },
+        delay: if options.spread == 0 { 0 } else { delay_for(key, options.spread) },
+        max_late: options.max_late,
+        zone: zone_index(mut j.zones, options.zone),
+        flags: if options.catch_up { CATCH_UP } else { 0 },
+    }
+    if slot.to_u64() == j.slots.len() {
+        j.slots.push(fresh)
+        j.tasks.push(.Some(move task))
+    } else {
+        j.slots[slot.to_u64()] = fresh
+        j.tasks[slot.to_u64()] = .Some(move task)
+    }
+    j.count += 1
+    j.plan(slot, now)
+    Job { slot, turn }
+}
+
+/// An interval that has no start yet starts at `now`.
+priv fn started(s: Schedule, now: i64) -> Schedule {
+    if s.is_interval() && s.minutes == 0 { s.anchored(now) } else { s }
+}
+
+priv fn zone_index(mut zones: Vec<Zone>, zone: Zone) -> u16 {
+    for i in 0..zones.len() {
+        if zones[i] == zone { return i.to_u16() }
+    }
+    assert zones.len() < 65_536
+    zones.push(zone)
+    (zones.len() - 1).to_u16()
+}
+
+/// Queues the first run of a slot after `after`. Without one the job stays idle.
+priv fn Jobs.plan<T>(mut j: Jobs<T>, slot: u32, after: i64) {
+    let s = j.slots[slot.to_u64()]
+    let next = s.schedule.next_in(after, j.zones[s.zone.to_u64()])
+    let .Some(at) = next else {
+        j.unqueue(slot)
+        return
+    }
+    j.slots[slot.to_u64()].at = at
+    j.enqueue(slot, at + s.delay.to_i64())
+}
+
+/// The next run that is due at `now`, or `.None` when all are done:
+/// `while jobs.due(now) is .Some(run) { .. }`.
+///
+/// The job is already set for its next run when you get this one, so you may remove, pause or
+/// change it. If the clock goes back, runs that were handed out do not come again.
+pub fn Jobs.due<T: std.Storable>(mut j: Jobs<T>, now: i64) -> Option<Run> {
+    j.finish()
+    while j.wakes.len() > 0 && j.wakes[0] <= now {
+        let slot = j.queue[0]
+        let s = j.slots[slot.to_u64()]
+        let zone = j.zones[s.zone.to_u64()]
+        let moment = now - s.delay.to_i64()
+        let at = s.at
+        if (s.flags & CATCH_UP) == 0 && moment > at {
+            at = s.schedule.prev_in(moment + 1, zone) ?? at
+        }
+        if s.max_late > 0 && moment - at > s.max_late.to_i64() {
+            // Too late. Go on with the first run that is not.
+            j.plan(slot, moment - s.max_late.to_i64() - 1)
+            continue
+        }
+        if s.left != NO_LIMIT { j.slots[slot.to_u64()].left = s.left - 1 }
+        if s.left == 1 { j.unqueue(slot) } else { j.plan(slot, at) }
+        let last = j.slots[slot.to_u64()].spot == IDLE
+        if last { j.done = slot }
+        return .Some(Run { job: Job { slot, turn: s.turn }, at, since: s.at, last })
+    }
+    .None
+}
+
+/// Removes the job whose last run was handed out.
+priv fn Jobs.finish<T: std.Storable>(mut j: Jobs<T>) {
+    if j.done == IDLE { return }
+    let slot = j.done
+    j.done = IDLE
+    let s = j.slots[slot.to_u64()]
+    if s.spot == IDLE { let _ = j.remove(Job { slot, turn: s.turn }) }
+}
+
+/// When to call [[Jobs.due]] next, in Unix seconds; `.None` when nothing is waiting.
+pub fn Jobs.next_wake<T>(j: Jobs<T>) -> Option<i64> {
+    if j.wakes.is_empty() { .None } else { .Some(j.wakes[0]) }
+}
+
+/// Seconds to sleep from `now` until something is due, but no more than `most`.
+pub fn Jobs.wait<T>(j: Jobs<T>, now: i64, most: u64) -> u64 {
+    let .Some(wake) = j.next_wake() else { return most }
+    if wake <= now { return 0 }
+    std.num.min((wake - now).to_u64(), most)
+}
+
+/// The number of jobs, with the paused ones.
+pub fn Jobs.len<T>(j: Jobs<T>) -> u64 { j.count.to_u64() }
+
+pub fn Jobs.is_empty<T>(j: Jobs<T>) -> bool { j.count == 0 }
+
+/// Whether the job is still here.
+pub fn Jobs.contains<T>(j: Jobs<T>, job: Job) -> bool {
+    let i = job.slot.to_u64()
+    i < j.slots.len() && j.slots[i].turn == job.turn && j.slots[i].spot != FREE
+}
+
+/// The task of a job.
+pub fn Jobs.task<T>(j: Jobs<T>, job: Job) -> Option<view T> {
+    if !j.contains(job) { return .None }
+    match j.tasks[job.slot.to_u64()] {
+        .Some(task) => .Some(task),
+        .None => .None,
+    }
+}
+
+/// The schedule of a job.
+pub fn Jobs.schedule<T>(j: Jobs<T>, job: Job) -> Option<Schedule> {
+    if j.contains(job) { .Some(j.slots[job.slot.to_u64()].schedule) } else { .None }
+}
+
+/// The time of the schedule the job runs at next. `.None` when it is paused, finished or gone.
+pub fn Jobs.next_run<T>(j: Jobs<T>, job: Job) -> Option<i64> {
+    if !j.contains(job) { return .None }
+    let s = j.slots[job.slot.to_u64()]
+    if s.spot == IDLE { .None } else { .Some(s.at) }
+}
+
+/// Whether the job is paused.
+pub fn Jobs.is_paused<T>(j: Jobs<T>, job: Job) -> bool {
+    j.contains(job) && (j.slots[job.slot.to_u64()].flags & PAUSED) != 0
+}
+
+/// Takes a job out and returns its task.
+pub fn Jobs.remove<T: std.Storable>(mut j: Jobs<T>, job: Job) -> Option<T> {
+    if !j.contains(job) { return .None }
+    j.unqueue(job.slot)
+    let i = job.slot.to_u64()
+    j.slots[i].spot = FREE
+    // A slot whose names have run out is not used again.
+    if job.turn < 0xffff_ffff {
+        j.slots[i].turn = job.turn + 1
+        j.slots[i].left = j.free
+        j.free = job.slot
+    }
+    j.count -= 1
+    std.mem.replace(mut j.tasks[i], .None)
+}
+
+/// Stops a job until [[Jobs.resume]]. Returns whether it was running.
+pub fn Jobs.pause<T>(mut j: Jobs<T>, job: Job) -> bool {
+    if !j.contains(job) || j.is_paused(job) { return false }
+    let i = job.slot.to_u64()
+    if j.slots[i].left == 0 { return false }
+    j.slots[i].flags |= PAUSED
+    j.unqueue(job.slot)
+    true
+}
+
+/// Continues a paused job with its first run after `now`. The runs in between are not missed
+/// runs. Returns whether it was paused.
+pub fn Jobs.resume<T>(mut j: Jobs<T>, job: Job, now: i64) -> bool {
+    if !j.is_paused(job) { return false }
+    j.slots[job.slot.to_u64()].flags &= ~PAUSED
+    j.plan(job.slot, now)
+    true
+}
+
+/// Gives a job another schedule, from its first run after `now`. Everything else stays. Returns
+/// whether the job is still here.
+pub fn Jobs.reschedule<T>(mut j: Jobs<T>, job: Job, schedule: Schedule, now: i64) -> bool {
+    if !j.contains(job) { return false }
+    let i = job.slot.to_u64()
+    j.slots[i].schedule = started(schedule, now)
+    if j.slots[i].left != 0 && !j.is_paused(job) { j.plan(job.slot, now) }
+    true
+}
+
+/// Plans every job again from `now`, for when the clock was set back or missed runs should be
+/// forgotten.
+pub fn Jobs.restart<T>(mut j: Jobs<T>, now: i64) {
+    for i in 0..j.slots.len() {
+        let s = j.slots[i]
+        if s.spot != FREE && s.spot != IDLE { j.plan(i.to_u32(), now) }
+    }
+}
+
+/// Steps through all jobs, in no particular order: start with 0, and `.None` ends it.
+///
+/// ```blood
+/// let i: u64 = 0
+/// while jobs.each(mut i) is .Some(job) { .. }
+/// ```
+pub fn Jobs.each<T>(j: Jobs<T>, mut i: u64) -> Option<Job> {
+    while i < j.slots.len() {
+        let s = j.slots[i]
+        i += 1
+        if s.spot != FREE { return .Some(Job { slot: (i - 1).to_u32(), turn: s.turn }) }
+    }
+    .None
+}
+
+/// Makes room for `more` jobs, so that adding them does not allocate.
+pub fn Jobs.reserve<T>(mut j: Jobs<T>, more: u64) {
+    j.slots.reserve(more)
+    j.tasks.reserve(more)
+    j.wakes.reserve(more)
+    j.queue.reserve(more)
+    if j.zones.is_empty() { j.zones.reserve(1) }
+}
+
+/// The bytes held on the heap, without what the tasks own.
+pub fn Jobs.memory<T>(j: Jobs<T>) -> u64 {
+    j.slots.cap() * std.mem.size_of<Slot>()
+        + j.tasks.cap() * std.mem.size_of<Option<T>>()
+        + j.wakes.cap() * 8
+        + j.queue.cap() * 4
+        + j.zones.cap() * std.mem.size_of<Zone>()
+}
+
+/// Whether queue place `a` comes before a run at `wake` of `slot`. Runs for the same moment go in
+/// the order of their slots.
+@inline
+priv fn Jobs.is_before<T>(j: Jobs<T>, a: u64, wake: i64, slot: u32) -> bool {
+    j.wakes[a] < wake || (j.wakes[a] == wake && j.queue[a] < slot)
+}
+
+@inline
+priv fn Jobs.put<T>(mut j: Jobs<T>, i: u64, wake: i64, slot: u32) {
+    j.wakes[i] = wake
+    j.queue[i] = slot
+    j.slots[slot.to_u64()].spot = i.to_u32()
+}
+
+/// Puts a slot in the queue at `wake`, moving it if it is there already.
+priv fn Jobs.enqueue<T>(mut j: Jobs<T>, slot: u32, wake: i64) {
+    let spot = j.slots[slot.to_u64()].spot
+    let i = spot.to_u64()
+    if spot == IDLE {
+        i = j.wakes.len()
+        j.wakes.push(wake)
+        j.queue.push(slot)
+    }
+    j.settle(i, wake, slot)
+}
+
+/// Finds the place for a run, starting from place `from`, which is free to write over.
+priv fn Jobs.settle<T>(mut j: Jobs<T>, from: u64, wake: i64, slot: u32) {
+    let i = from
+    while i > 0 {
+        let up = (i - 1) / 4
+        if j.is_before(up, wake, slot) { break }
+        j.put(i, j.wakes[up], j.queue[up])
+        i = up
+    }
+    let n = j.wakes.len()
+    while i * 4 + 1 < n {
+        let best = i * 4 + 1
+        let end = std.num.min(best + 4, n)
+        for c in best + 1..end {
+            if j.is_before(c, j.wakes[best], j.queue[best]) { best = c }
+        }
+        if !j.is_before(best, wake, slot) { break }
+        j.put(i, j.wakes[best], j.queue[best])
+        i = best
+    }
+    j.put(i, wake, slot)
+}
+
+/// Takes a slot out of the queue, if it is there.
+priv fn Jobs.unqueue<T>(mut j: Jobs<T>, slot: u32) {
+    let spot = j.slots[slot.to_u64()].spot
+    if spot == IDLE || spot == FREE { return }
+    j.slots[slot.to_u64()].spot = IDLE
+    let last = j.wakes.len() - 1
+    let wake = j.wakes[last]
+    let moved = j.queue[last]
+    j.wakes.truncate(last)
+    j.queue.truncate(last)
+    if spot.to_u64() < last { j.settle(spot.to_u64(), wake, moved) }
+}

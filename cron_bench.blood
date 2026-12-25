@@ -1,0 +1,112 @@
+/// Benchmarks. Searches start from 1024 different moments spread over 34 years, so no result can
+/// be reused, and each step makes 1024 of them.
+namespace cron
+
+priv const STARTS: u64 = 1024
+
+priv fn schedule_of(text: str) -> Schedule {
+    parse(text) ?? Schedule.every(1)
+}
+
+@overflow(wrap)
+priv fn moments() -> Vec<i64> {
+    let state: u64 = 7
+    let out: Vec<i64> = []
+    for _ in 0..STARTS {
+        state = state * 6364136223846793005 + 1442695040888963407
+        out.push(((state >> 33) % (1 << 30)).to_i64() + 1_000_000_000)
+    }
+    out
+}
+
+priv fn bench_next(mut b: std.perf.Bencher, text: str) -> u64 {
+    let s = schedule_of(text)
+    let from = moments()
+    let sum: u64 = 0
+    while b.step() {
+        for t in from { sum = sum.wrapping_add((s.next(t) ?? 0).to_u64()) }
+    }
+    sum
+}
+
+/// 1024 searches: every 15 minutes.
+pub fn bench_next_quarter_hour(mut b: std.perf.Bencher) -> u64 { bench_next(mut b, "*/15 * * * *") }
+
+/// 1024 searches: 09:30 on working days.
+pub fn bench_next_working_day(mut b: std.perf.Bencher) -> u64 { bench_next(mut b, "30 9 * * MON-FRI") }
+
+/// 1024 searches: the last Friday of the month.
+pub fn bench_next_last_friday(mut b: std.perf.Bencher) -> u64 { bench_next(mut b, "0 0 * * FRIL") }
+
+/// 1024 searches: 29 February, up to eight years away.
+pub fn bench_next_leap_day(mut b: std.perf.Bencher) -> u64 { bench_next(mut b, "0 0 29 2 *") }
+
+/// 1024 searches backwards: 09:30 on working days.
+pub fn bench_prev_working_day(mut b: std.perf.Bencher) -> u64 {
+    let s = schedule_of("30 9 * * MON-FRI")
+    let from = moments()
+    let sum: u64 = 0
+    while b.step() {
+        for t in from { sum = sum.wrapping_add((s.prev(t) ?? 0).to_u64()) }
+    }
+    sum
+}
+
+/// 1024 searches: 09:30 on working days in Berlin.
+pub fn bench_next_zone(mut b: std.perf.Bencher) -> u64 {
+    let s = schedule_of("30 9 * * MON-FRI")
+    let zone = Zone.parse("CET-1CEST,M3.5.0,M10.5.0/3") ?? Zone.utc()
+    let from = moments()
+    let sum: u64 = 0
+    while b.step() {
+        for t in from { sum = sum.wrapping_add((s.next_in(t, zone) ?? 0).to_u64()) }
+    }
+    sum
+}
+
+/// Reads one expression.
+pub fn bench_parse(mut b: std.perf.Bencher) -> u64 {
+    let texts = ["30 9 * * MON-FRI", "31 9 * * MON-FRI", "32 9 * * MON-FRI", "33 9 * * MON-FRI"]
+    let sum: u64 = 0
+    let i: u64 = 0
+    while b.step() {
+        sum = sum.wrapping_add(schedule_of(texts[i % 4]).minutes)
+        i += 1
+    }
+    sum
+}
+
+priv fn bench_queue(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let texts = ["*/5 * * * *", "7 * * * *", "30 9 * * MON-FRI", "0 0 1 * *"]
+    let j: Jobs<u64> = Jobs.new()
+    for i in 0..n { j.add_with(schedule_of(texts[i % 4]), i, 1_000_000_000, Options { spread: 300 }) }
+    let runs: u64 = 0
+    while b.step() {
+        // One run: take it out and put the job back for its next one.
+        let now = j.next_wake() ?? 0
+        if j.due(now) is .Some(run) { runs = runs.wrapping_add(run.at.to_u64()) }
+    }
+    runs
+}
+
+/// One run out of a queue of 1,000 jobs, with the job planned again.
+pub fn bench_due_thousand(mut b: std.perf.Bencher) -> u64 { bench_queue(mut b, 1_000) }
+
+/// The same with 100,000 jobs.
+pub fn bench_due_hundred_thousand(mut b: std.perf.Bencher) -> u64 { bench_queue(mut b, 100_000) }
+
+/// Adds a job to 10,000 others and removes it.
+pub fn bench_add_remove(mut b: std.perf.Bencher) -> u64 {
+    let j: Jobs<u64> = Jobs.new()
+    let s = schedule_of("*/5 * * * *")
+    for i in 0u64..10_000 { j.add_with(s, i, i.to_i64() * 60, Options {}) }
+    let n: u64 = 0
+    let sum: u64 = 0
+    while b.step() {
+        // Steps of a prime number of seconds, so the job lands all over the queue.
+        n = (n + 100_003) % 600_000
+        let job = j.add_with(s, n, n.to_i64(), Options {})
+        sum = sum.wrapping_add(j.remove(job) ?? 0)
+    }
+    sum
+}

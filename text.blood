@@ -1,0 +1,398 @@
+/// Schedules as text: the shortest expression, and a sentence for people.
+namespace cron
+
+impl Show for Schedule {
+    /// The expression in one standard form, which [[parse]] reads back to an equal schedule.
+    fn show(x: Self, mut s: str) {
+        if x.is_interval() {
+            s.push("@every ")
+            push_length(mut s, x.seconds)
+            return
+        }
+        if x.seconds != 1 {
+            push_set(mut s, x.seconds, 0, 59, true)
+            s.push(" ")
+        }
+        push_set(mut s, x.minutes, 0, 59, true)
+        s.push(" ")
+        push_set(mut s, x.hours.to_u64(), 0, 23, true)
+        s.push(" ")
+        // Two restricted day fields are joined with "and" only when one starts with `*`.
+        let both = (x.week & EITHER) == 0 && x.days != ALL_DAYS && (x.week & WEEK_BITS) != ALL_WEEK
+        let star_day = both && (x.days & 2) != 0
+        push_days(mut s, x, star_day)
+        s.push(" ")
+        push_set(mut s, months_of(x) << 1, 1, 12, true)
+        s.push(" ")
+        push_week(mut s, x.week, both && !star_day)
+    }
+}
+
+/// Appends a length such as `1h30m`.
+priv fn push_length(mut s: str, seconds: u64) {
+    let days = seconds / 86_400
+    let hours = seconds / 3_600 % 24
+    let minutes = seconds / 60 % 60
+    if days > 0 { s.push("${days}d") }
+    if hours > 0 { s.push("${hours}h") }
+    if minutes > 0 { s.push("${minutes}m") }
+    if seconds % 60 > 0 { s.push("${seconds % 60}s") }
+}
+
+/// Appends `, ` or `,` between items.
+@inline
+priv fn comma(mut s: str, mut first: bool) {
+    if first { first = false } else { s.push(",") }
+}
+
+/// The values `low`, `low + step` and so on up to `high`.
+priv fn stepped(low: u64, high: u64, step: u64) -> u64 {
+    let out: u64 = 0
+    let v = low
+    while v <= high {
+        out |= 1u64 << v
+        v += step
+    }
+    out
+}
+
+/// Appends a set of values as `*`, `*/5`, `3/10`, ranges and single values. `star` allows a
+/// form that starts with `*`.
+priv fn push_set(mut s: str, bits: u64, low: u64, high: u64, star: bool) {
+    let first = lowest(bits)
+    let rest = bits & (bits - 1)
+    if star && bits == stepped(low, high, 1) {
+        s.push("*")
+        return
+    }
+    if rest != 0 {
+        let step = lowest(rest) - first
+        if step > 1 && bits == stepped(first, high, step) {
+            if star && first == low {
+                s.push("*/$step")
+                return
+            }
+            if bits.popcount() > 2 {
+                s.push("$first/$step")
+                return
+            }
+        }
+    }
+    let start = true
+    push_runs(mut s, bits, mut start)
+}
+
+/// Appends values as single numbers and ranges.
+priv fn push_runs(mut s: str, bits: u64, mut start: bool) {
+    let left = bits
+    while left != 0 {
+        let a = lowest(left)
+        let b = run_end(left, a)
+        comma(mut s, mut start)
+        if b - a >= 2 {
+            s.push("$a-$b")
+            left = above(left, b)
+        } else {
+            s.push("$a")
+            left = above(left, a)
+        }
+    }
+}
+
+/// The last value of the unbroken run that starts at `a`.
+priv fn run_end(bits: u64, a: u64) -> u64 {
+    let b = a
+    while b < 63 && ((bits >> (b + 1)) & 1) != 0 { b += 1 }
+    b
+}
+
+/// Appends the largest set of the form `*/n` within `bits`, which holds `low`, and returns the
+/// values it leaves out.
+priv fn push_star(mut s: str, bits: u64, low: u64, high: u64) -> u64 {
+    let step: u64 = 2
+    while (stepped(low, high, step) & ~bits) != 0 { step += 1 }
+    s.push("*/$step")
+    bits & ~stepped(low, high, step)
+}
+
+priv fn push_days(mut s: str, x: Schedule, star: bool) {
+    let days = x.days.to_u64()
+    if x.days == ALL_DAYS {
+        s.push("*")
+        return
+    }
+    let first = true
+    if star {
+        days = push_star(mut s, days, 1, 31)
+        first = false
+        push_runs(mut s, days, mut first)
+    } else if days != 0 {
+        push_set(mut s, days, 1, 31, false)
+        first = false
+    }
+    for n in 0u32..31 {
+        if ((x.ends >> n) & 1) == 0 { continue }
+        comma(mut s, mut first)
+        s.push(if n == 0 { "L" } else { "L-$n" })
+    }
+    for n in 0u32..32 {
+        if ((x.nearest >> n) & 1) == 0 { continue }
+        comma(mut s, mut first)
+        s.push(if n == 0 { "LW" } else { "${n}W" })
+    }
+}
+
+/// The weekdays that match in every week, as bits 0 to 6 from Sunday.
+priv fn whole_weekdays(week: u64) -> u64 {
+    let out: u64 = 0
+    for w in 0u64..7 {
+        if ((week >> (w * 6)) & 31) == 31 { out |= 1u64 << w }
+    }
+    out
+}
+
+priv fn push_week(mut s: str, week: u64, star: bool) {
+    let whole = whole_weekdays(week)
+    if (week & WEEK_BITS) == ALL_WEEK {
+        s.push("*")
+        return
+    }
+    let first = true
+    if star {
+        whole = push_star(mut s, whole, 0, 6)
+        first = false
+    }
+    push_runs(mut s, whole, mut first)
+    whole = whole_weekdays(week)
+    for w in 0u64..7 {
+        if ((whole >> w) & 1) != 0 { continue }
+        let bits = (week >> (w * 6)) & 63
+        for n in 0u64..6 {
+            if ((bits >> n) & 1) == 0 { continue }
+            comma(mut s, mut first)
+            s.push(if n == 5 { "${w}L" } else { "$w#${n + 1}" })
+        }
+    }
+}
+
+/// The schedule in English, such as `At 09:00, Monday to Friday`.
+pub fn Schedule.describe(s: Schedule) -> str {
+    if s.is_interval() { return describe_interval(s.seconds) }
+    let out = describe_time(s)
+    let any_day = s.days == ALL_DAYS && (s.week & WEEK_BITS) == ALL_WEEK
+    if any_day {
+        if few_times(s) && months_of(s) == ALL_MONTHS { out.push(", every day") }
+    } else if s.days == ALL_DAYS {
+        out.push(", ${join(weekday_words(s.week), "and")}")
+    } else {
+        out.push(", on ${join(day_words(s), "and")} of the month")
+        if (s.week & EITHER) != 0 {
+            out.push(", or on ${join(weekday_words(s.week), "and")}")
+        } else if (s.week & WEEK_BITS) != ALL_WEEK {
+            out.push(", if it is also ${join(weekday_words(s.week), "or")}")
+        }
+    }
+    if months_of(s) != ALL_MONTHS { out.push(", in ${join(month_words(months_of(s)), "and")}") }
+    out
+}
+
+/// Whether the runs of a day are few enough to list.
+priv fn few_times(s: Schedule) -> bool {
+    s.seconds.popcount() * s.minutes.popcount() * s.hours.to_u64().popcount() <= 4
+}
+
+/// `items` with commas, and `word` before the last.
+priv fn join(items: Vec<str>, word: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(if i + 1 == items.len() { " $word " } else { ", " }) }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn count_of(n: u64, unit: str) -> str {
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}
+
+priv fn describe_interval(seconds: u64) -> str {
+    if seconds == 1 { return "Every second" }
+    if seconds == 60 { return "Every minute" }
+    if seconds == 3_600 { return "Every hour" }
+    let parts: Vec<str> = []
+    if seconds >= 86_400 { parts.push(count_of(seconds / 86_400, "day")) }
+    if seconds / 3_600 % 24 > 0 { parts.push(count_of(seconds / 3_600 % 24, "hour")) }
+    if seconds / 60 % 60 > 0 { parts.push(count_of(seconds / 60 % 60, "minute")) }
+    if seconds % 60 > 0 { parts.push(count_of(seconds % 60, "second")) }
+    "Every ${join(parts, "and")}"
+}
+
+priv fn describe_time(s: Schedule) -> str {
+    if few_times(s) {
+        let times: Vec<str> = []
+        for h in 0u64..24 {
+            if ((s.hours.to_u64() >> h) & 1) == 0 { continue }
+            for m in 0u64..60 {
+                if ((s.minutes >> m) & 1) == 0 { continue }
+                for sec in 0u64..60 {
+                    if ((s.seconds >> sec) & 1) == 0 { continue }
+                    times.push(if s.seconds == 1 { "${two(h)}:${two(m)}" } else { "${two(h)}:${two(m)}:${two(sec)}" })
+                }
+            }
+        }
+        return "At ${join(times, "and")}"
+    }
+    let out = ""
+    if s.seconds == 1 {
+        out.push(sixty_words(s.minutes, "minute"))
+    } else if s.minutes == ALL_SIXTY {
+        out.push(sixty_words(s.seconds, "second"))
+        if !out.starts_with("Every") { out.push(" of every minute") }
+    } else {
+        out.push("${sixty_words(s.seconds, "second")}, at ${number_words(s.minutes, "minute")}")
+    }
+    let hours = s.hours.to_u64()
+    if s.hours == ALL_HOURS {
+        if s.minutes != ALL_SIXTY && !(s.seconds == 1 && out.starts_with("Every")) { out.push(" of every hour") }
+        return out
+    }
+    let step = step_of(hours, 23)
+    if step > 0 {
+        out.push(", every $step hours from 00:00")
+        return out
+    }
+    // One unbroken run of hours, perhaps over midnight.
+    let first = lowest(hours)
+    if ((hours >> 23) & 1) != 0 && first == 0 {
+        first = 23
+        while ((hours >> (first - 1)) & 1) != 0 { first -= 1 }
+    }
+    let n = hours.popcount()
+    let whole = true
+    for i in 0..n {
+        if ((hours >> ((first + i) % 24)) & 1) == 0 { whole = false }
+    }
+    if whole {
+        out.push(", from ${two(first)}:00 to ${two((first + n - 1) % 24)}:59")
+    } else {
+        out.push(", in ${number_words(hours, "hour")}")
+    }
+    out
+}
+
+/// `n` when `bits` is every `n`th value from 0, with more than two of them; 0 otherwise.
+priv fn step_of(bits: u64, high: u64) -> u64 {
+    if (bits & 1) == 0 || bits.popcount() < 2 { return 0 }
+    let step = lowest(bits & (bits - 1))
+    if step > 1 && (high + 1) % step == 0 && bits == stepped(0, high, step) { step } else { 0 }
+}
+
+/// `Every minute`, `Every 15 minutes` or `At minutes 5 and 35`.
+priv fn sixty_words(bits: u64, unit: str) -> str {
+    if bits == ALL_SIXTY { return "Every $unit" }
+    let step = step_of(bits, 59)
+    if step > 0 { return "Every $step ${unit}s" }
+    "At ${number_words(bits, unit)}"
+}
+
+/// `minute 5`, or `minutes 0, 10 and 20 to 30`.
+priv fn number_words(bits: u64, unit: str) -> str {
+    let list = join(run_words(bits), "and")
+    if bits.popcount() == 1 { "$unit $list" } else { "${unit}s $list" }
+}
+
+priv fn run_words(bits: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = bits
+    while left != 0 {
+        let a = lowest(left)
+        let b = run_end(left, a)
+        if b - a >= 2 {
+            out.push("$a to $b")
+            left = above(left, b)
+        } else {
+            out.push("$a")
+            left = above(left, a)
+        }
+    }
+    out
+}
+
+priv fn day_words(s: Schedule) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.days != 0 { out.push(number_words(s.days.to_u64(), "day")) }
+    for n in 0u32..31 {
+        if ((s.ends >> n) & 1) == 0 { continue }
+        out.push(if n == 0 { "the last day" } else { "the day ${count_of(n.to_u64(), "day")} before the last" })
+    }
+    for n in 0u32..32 {
+        if ((s.nearest >> n) & 1) == 0 { continue }
+        out.push(if n == 0 { "the last working day" } else { "the working day nearest day $n" })
+    }
+    out
+}
+
+priv const WEEK_ORDER: [std.time.Weekday; 7] = [.Sun, .Mon, .Tue, .Wed, .Thu, .Fri, .Sat]
+
+priv fn weekday_words(week: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = whole_weekdays(week)
+    // From Monday, so that Saturday and Sunday are side by side.
+    let i: u64 = 0
+    while i < 7 {
+        let w = (i + 1) % 7
+        let name = std.time.weekday_long(WEEK_ORDER[w])
+        if ((whole >> w) & 1) != 0 {
+            let j = i
+            while j < 6 && ((whole >> ((j + 2) % 7)) & 1) != 0 { j += 1 }
+            if j >= i + 2 {
+                out.push("$name to ${std.time.weekday_long(WEEK_ORDER[(j + 1) % 7])}")
+                i = j
+            } else {
+                out.push(name.clone())
+            }
+        }
+        i += 1
+    }
+    for i in 0u64..7 {
+        let w = (i + 1) % 7
+        if ((whole >> w) & 1) != 0 { continue }
+        let bits = (week >> (w * 6)) & 63
+        let name = std.time.weekday_long(WEEK_ORDER[w])
+        for n in 0u64..6 {
+            if ((bits >> n) & 1) == 0 { continue }
+            let nth = match n {
+                0 => "1st",
+                1 => "2nd",
+                2 => "3rd",
+                3 => "4th",
+                4 => "5th",
+                _ => "last",
+            }
+            out.push("the $nth $name")
+        }
+    }
+    out
+}
+
+priv fn month_words(months: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = months
+    while left != 0 {
+        let a = lowest(left)
+        let b = run_end(left, a)
+        let name = std.time.month_long(std.time.Month((a + 1).to_u8()))
+        if b - a >= 2 {
+            out.push("$name to ${std.time.month_long(std.time.Month((b + 1).to_u8()))}")
+            left = above(left, b)
+        } else {
+            out.push(name.clone())
+            left = above(left, a)
+        }
+    }
+    out
+}

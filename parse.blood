@@ -1,0 +1,291 @@
+/// Reading cron expressions.
+namespace cron
+
+priv const MAX_LEN: u64 = 1024
+
+/// What one field of an expression selects.
+@derive(Copy)
+priv struct Picked {
+    /// Bit `n` for value `n`; for weekdays the six bits a day of [[Schedule]].
+    priv bits: u64 = 0,
+    priv ends: u32 = 0,
+    priv nearest: u32 = 0,
+    /// Whether the field starts with `*`.
+    priv star: bool = false,
+}
+
+/// Reads a cron expression.
+///
+/// Five fields are minute, hour, day of month, month and day of week; with six, seconds come
+/// first. Also `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`
+/// and `@every 1h30m`. Fails on days that no month has, such as 31 February.
+pub fn parse(text: str) -> Schedule fails { Error } {
+    let b: [u8] = text
+    if b.len() > MAX_LEN { fail Error { kind: .TooLong, field: .Expression, at: MAX_LEN } }
+    let from: [u64; 6] = [0; 6]
+    let to: [u64; 6] = [0; 6]
+    let count: u64 = 0
+    let at: u64 = 0
+    let extra: u64 = 0
+    while true {
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        if at == b.len() { break }
+        let start = at
+        while at < b.len() && !is_space(b[at]) { at += 1 }
+        if count < 6 {
+            from[count] = start
+            to[count] = at
+        } else if count == 6 {
+            extra = start
+        }
+        count += 1
+    }
+    if count == 0 { fail Error { kind: .Empty, field: .Expression, at: 0 } }
+    if b[from[0]] == '@' {
+        let name = from[0]
+        if word_is(b, name, to[0], "@every") {
+            if count == 1 { fail Error { kind: .BadInterval, field: .Expression, at: b.len() } }
+            if count > 2 { fail Error { kind: .BadInterval, field: .Expression, at: from[2] } }
+            return parse_interval(b, from[1], to[1])?
+        }
+        if count > 1 { fail Error { kind: .FieldCount, field: .Expression, at: from[1], value: count } }
+        return parse_macro(b, name, to[0])?
+    }
+    if count < 5 { fail Error { kind: .FieldCount, field: .Expression, at: b.len(), value: count } }
+    if count > 6 { fail Error { kind: .FieldCount, field: .Expression, at: extra, value: count } }
+    let i = count - 5
+    let seconds: u64 = 1
+    if i == 1 { seconds = parse_field(b, from[0], to[0], .Second)?.bits }
+    let minutes = parse_field(b, from[i], to[i], .Minute)?.bits
+    let hours = parse_field(b, from[i + 1], to[i + 1], .Hour)?.bits
+    let day = parse_field(b, from[i + 2], to[i + 2], .Day)?
+    let months = parse_field(b, from[i + 3], to[i + 3], .Month)?.bits
+    let weekday = parse_field(b, from[i + 4], to[i + 4], .Weekday)?
+    let s = combine(seconds, minutes, hours, day, months, weekday)
+    if !has_a_day(s) { fail Error { kind: .NeverRuns, field: .Day, at: from[i + 2] } }
+    s
+}
+
+/// The schedule of six fields, in one form for everything that means the same.
+priv fn combine(seconds: u64, minutes: u64, hours: u64, day: Picked, months: u64, weekday: Picked) -> Schedule {
+    let days = day.bits.to_u32()
+    let ends = day.ends
+    let nearest = day.nearest
+    if days == ALL_DAYS {
+        ends = 0
+        nearest = 0
+    }
+    let week = weekday.bits
+    for w in 0u64..7 {
+        // The last Friday is one of all Fridays.
+        if ((week >> (w * 6)) & 31) == 31 { week &= ~(32u64 << (w * 6)) }
+    }
+    if !day.star && !weekday.star {
+        if days == ALL_DAYS || week == ALL_WEEK {
+            days = ALL_DAYS
+            ends = 0
+            nearest = 0
+            week = ALL_WEEK
+        } else {
+            week |= EITHER
+        }
+    }
+    week |= (months >> 1) << MONTH_SHIFT
+    Schedule { seconds, minutes, week, hours: hours.to_u32(), days, ends, nearest }
+}
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+@inline
+priv fn is_letter(c: u8) -> bool { upper(c) >= 'A' && upper(c) <= 'Z' }
+
+/// The byte at `at`, in upper case; 0 from `to` on.
+@inline
+priv fn look(b: [u8], at: u64, to: u64) -> u8 {
+    if at < to { upper(b[at]) } else { 0 }
+}
+
+/// Whether the text from `from` to `to` is `word`, ignoring case.
+priv fn word_is(b: [u8], from: u64, to: u64, word: str) -> bool {
+    let w: [u8] = word
+    if to - from != w.len() { return false }
+    for i in 0..w.len() {
+        if upper(b[from + i]) != upper(w[i]) { return false }
+    }
+    true
+}
+
+/// Reads digits from `at` on. Values stop growing at ten digits.
+priv fn number(b: [u8], mut at: u64, to: u64, field: Field) -> u64 fails { Error } {
+    if at >= to { fail Error { kind: .MissingValue, field, at } }
+    if !is_digit(b[at]) {
+        fail Error { kind: if b[at] == ',' || b[at] == '-' || b[at] == '/' { .MissingValue } else { .Unexpected }, field, at }
+    }
+    let n: u64 = 0
+    while at < to && is_digit(b[at]) {
+        if n < 1_000_000_000 { n = n * 10 + (b[at] - '0').to_u64() }
+        at += 1
+    }
+    n
+}
+
+priv const NAMES: str = "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
+priv const DAY_NAMES: str = "SUNMONTUEWEDTHUFRISAT"
+
+/// Reads a number or name that belongs in `field`.
+priv fn value(b: [u8], mut at: u64, to: u64, field: Field) -> u64 fails { Error } {
+    let start = at
+    let (low, high) = limits(field)
+    if at < to && is_letter(b[at]) && (field == .Month || field == .Weekday) {
+        let names: [u8] = if field == .Month { NAMES } else { DAY_NAMES }
+        let i: u64 = 0
+        while i < names.len() {
+            if look(b, at, to) == names[i] && look(b, at + 1, to) == names[i + 1] && look(b, at + 2, to) == names[i + 2] {
+                at += 3
+                return low + i / 3
+            }
+            i += 3
+        }
+        fail Error { kind: .UnknownName, field, at }
+    }
+    let n = number(b, mut at, to, field)?
+    if n < low || n > high { fail Error { kind: .OutOfRange, field, at: start, value: n } }
+    n
+}
+
+/// Reads one field: items with commas between them.
+priv fn parse_field(b: [u8], from: u64, to: u64, field: Field) -> Picked fails { Error } {
+    let out = Picked { star: b[from] == '*' || b[from] == '?' }
+    let at = from
+    while true {
+        parse_item(b, mut at, to, field, mut out)?
+        if at == to { break }
+        if b[at] != ',' { fail Error { kind: .Unexpected, field, at } }
+        at += 1
+    }
+    out
+}
+
+/// Reads one item, such as `5`, `10-20/2`, `L-3`, `15W` or `FRI#2`.
+priv fn parse_item(b: [u8], mut at: u64, to: u64, field: Field, mut out: Picked) fails { Error } {
+    let (low, high) = limits(field)
+    if field == .Weekday { high = 6 }
+    let size = high - low + 1
+    let first = low
+    let last = high
+    let c = look(b, at, to)
+    if c == '*' || (c == '?' && (field == .Day || field == .Weekday)) {
+        at += 1
+    } else if c == 'L' && field == .Day {
+        at += 1
+        let next = look(b, at, to)
+        if next == 'W' {
+            at += 1
+            out.nearest |= 1
+        } else if next == '-' {
+            at += 1
+            let start = at
+            let n = number(b, mut at, to, field)?
+            if n < 1 || n > 30 { fail Error { kind: .OutOfRange, field, at: start, value: n } }
+            out.ends |= 1u32 << n.to_u32()
+        } else {
+            out.ends |= 1
+        }
+        return
+    } else {
+        if c == 'L' && field == .Weekday && !is_letter(look(b, at + 1, to)) {
+            fail Error { kind: .LoneLast, field, at }
+        }
+        first = value(b, mut at, to, field)?
+        let next = look(b, at, to)
+        if next == 'W' && field == .Day {
+            at += 1
+            out.nearest |= 1u32 << first.to_u32()
+            return
+        }
+        if next == 'L' && field == .Weekday {
+            at += 1
+            out.bits |= 32u64 << (first % 7 * 6)
+            return
+        }
+        if next == '#' && field == .Weekday {
+            at += 1
+            let start = at
+            let n = number(b, mut at, to, field)?
+            if n < 1 || n > 5 { fail Error { kind: .Unexpected, field, at: start } }
+            out.bits |= 1u64 << (first % 7 * 6 + n - 1)
+            return
+        }
+        last = first
+        if next == '-' {
+            at += 1
+            last = value(b, mut at, to, field)?
+        } else if next == '/' {
+            last = high
+        }
+    }
+    let step: u64 = 1
+    if look(b, at, to) == '/' {
+        at += 1
+        let start = at
+        step = number(b, mut at, to, field)?
+        if step == 0 { fail Error { kind: .ZeroStep, field, at: start } }
+        if step > size { fail Error { kind: .LongStep, field, at: start, value: step } }
+    }
+    // Sunday is both 0 and 7, so FRI-7 ends on it and 7-2 starts on it.
+    if field == .Weekday && first == 7 {
+        first = 0
+        if last == 7 { last = 0 }
+    }
+    // A range may go past the end of the field, as in 22-2 or NOV-FEB.
+    let length = if last >= first { last - first } else { last + size - first }
+    let i: u64 = 0
+    while i <= length {
+        let v = low + (first - low + i) % size
+        out.bits |= if field == .Weekday { 31u64 << (v * 6) } else { 1u64 << v }
+        i += step
+    }
+}
+
+/// Reads a name such as `@daily`.
+priv fn parse_macro(b: [u8], from: u64, to: u64) -> Schedule fails { Error } {
+    if word_is(b, from, to, "@yearly") || word_is(b, from, to, "@annually") { return parse("0 0 1 1 *")? }
+    if word_is(b, from, to, "@monthly") { return parse("0 0 1 * *")? }
+    if word_is(b, from, to, "@weekly") { return parse("0 0 * * 0")? }
+    if word_is(b, from, to, "@daily") || word_is(b, from, to, "@midnight") { return parse("0 0 * * *")? }
+    if word_is(b, from, to, "@hourly") { return parse("0 * * * *")? }
+    if word_is(b, from, to, "@reboot") { fail Error { kind: .Reboot, field: .Expression, at: from } }
+    fail Error { kind: .UnknownMacro, field: .Expression, at: from }
+}
+
+/// Reads the length after `@every`, such as `1h30m`.
+priv fn parse_interval(b: [u8], from: u64, to: u64) -> Schedule fails { Error } {
+    let at = from
+    let total: u64 = 0
+    let below: u64 = 1_000_000
+    while at < to {
+        if !is_digit(b[at]) { fail Error { kind: .BadInterval, field: .Expression, at } }
+        let n = number(b, mut at, to, .Expression)?
+        let unit: u64 = match look(b, at, to) {
+            'D' => 86_400,
+            'H' => 3_600,
+            'M' => 60,
+            'S' => 1,
+            _ => 0,
+        }
+        if unit == 0 || unit >= below { fail Error { kind: .BadInterval, field: .Expression, at } }
+        at += 1
+        below = unit
+        total += n * unit
+    }
+    // 4,294,967,295 seconds are about 136 years.
+    if total == 0 || total > 0xffff_ffff { fail Error { kind: .BadInterval, field: .Expression, at: from } }
+    every_from(total, 0)
+}

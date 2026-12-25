@@ -1,0 +1,332 @@
+/// `Schedule`: a parsed cron expression, and the search for its runs on a plain calendar.
+namespace cron
+
+/// The first moment this package handles, 0001-01-01 00:00:00, in Unix seconds.
+pub const MIN_TIME: i64 = -62135596800
+/// The last moment this package handles, 9999-12-31 23:59:59, in Unix seconds.
+pub const MAX_TIME: i64 = 253402300799
+
+priv const DAY: i64 = 86_400
+priv const ALL_SIXTY: u64 = 0x0fff_ffff_ffff_ffff
+priv const ALL_HOURS: u32 = 0x00ff_ffff
+priv const ALL_DAYS: u32 = 0xffff_fffe
+/// The seven weekdays, each with its five "nth of the month" bits set.
+priv const ALL_WEEK: u64 = 0x01f7_df7d_f7df
+priv const WEEK_BITS: u64 = 0x03ff_ffff_ffff
+priv const ALL_MONTHS: u64 = 0x0fff
+priv const MONTH_SHIFT: u64 = 48
+/// Day of month and day of week are both restricted, so either is enough.
+priv const EITHER: u64 = 0x4000_0000_0000_0000
+/// The schedule is a fixed interval instead of a set of calendar fields.
+priv const EVERY: u64 = 0x8000_0000_0000_0000
+
+/// When something runs: 40 bytes, `Copy`, with nothing on the heap.
+///
+/// Make one with [[parse]] or [[Schedule.every]]. Two expressions that mean the same, such as
+/// `0 0 * * 1-5` and `0 0 * * MON-FRI`, give equal schedules.
+@derive(Copy, Eq, Hash)
+pub struct Schedule {
+    /// Seconds 0 to 59, or the interval of [[Schedule.every]].
+    priv seconds: u64,
+    /// Minutes 0 to 59, or the moment an interval counts from.
+    priv minutes: u64,
+    /// Six bits for each weekday from Sunday: the first to the fifth of the month, then the last.
+    /// Above them the twelve months, `EITHER` and `EVERY`.
+    priv week: u64,
+    priv hours: u32,
+    /// Days 1 to 31.
+    priv days: u32,
+    /// Bit `n` is the day `n` days before the last of the month.
+    priv ends: u32,
+    /// Bit `n` is the weekday nearest day `n`; bit 0 is the last weekday of the month.
+    priv nearest: u32,
+}
+
+/// A run every `seconds` seconds, counted from the start of 1970 in UTC. [[Schedule.anchored]]
+/// picks another start, and [[Jobs.add]] counts from the moment the job is added.
+pub fn Schedule.every(seconds: u32) -> Schedule requires seconds > 0 {
+    every_from(seconds.to_u64(), 0)
+}
+
+priv fn every_from(seconds: u64, anchor: i64) -> Schedule {
+    Schedule { seconds, minutes: anchor.to_u64(), week: EVERY, hours: 0, days: 0, ends: 0, nearest: 0 }
+}
+
+/// An interval schedule that counts from `start`, in Unix seconds. Any other schedule is returned
+/// as it is.
+pub fn Schedule.anchored(s: Schedule, start: i64) -> Schedule {
+    if !s.is_interval() { return s }
+    every_from(s.seconds, std.num.clamp(start, MIN_TIME, MAX_TIME))
+}
+
+/// Whether this is an interval, from [[Schedule.every]] or `@every`.
+pub fn Schedule.is_interval(s: Schedule) -> bool {
+    (s.week & EVERY) != 0
+}
+
+/// Whether the schedule names particular hours. Such a schedule runs once when clocks go back,
+/// and still runs when they skip its time.
+priv fn names_hours(s: Schedule) -> bool {
+    s.hours != ALL_HOURS
+}
+
+@inline
+priv fn months_of(s: Schedule) -> u64 {
+    (s.week >> MONTH_SHIFT) & ALL_MONTHS
+}
+
+/// The days of one month that match, as bits 1 to 31. `lead` is the weekday of the 1st, with 0
+/// for Sunday, and `len` the number of days.
+priv fn month_days(s: Schedule, lead: u64, len: u64) -> u32 {
+    let one: u64 = 1
+    let valid = ((one << (len + 1)) - 2).to_u32()
+    let by_day = s.days & valid
+    if s.ends != 0 {
+        by_day |= (s.ends.reverse_bits() >> (31 - len).to_u32()) & valid
+    }
+    if s.nearest != 0 { by_day |= nearest_days(s.nearest, lead, len) }
+    let by_week = valid
+    if (s.week & WEEK_BITS) != ALL_WEEK {
+        by_week = week_days(s.week, lead, len) & valid
+    }
+    if (s.week & EITHER) != 0 { by_day | by_week } else { by_day & by_week }
+}
+
+/// The days that the weekday bits select.
+priv fn week_days(week: u64, lead: u64, len: u64) -> u32 {
+    let out: u64 = 0
+    for w in 0u64..7 {
+        let bits = (week >> (w * 6)) & 63
+        if bits == 0 { continue }
+        let first = 1 + (w + 7 - lead) % 7
+        if (bits & 31) == 31 {
+            // Every one of them: days first, first + 7 .. first + 28.
+            out |= 0x1020_4081u64 << first
+            continue
+        }
+        for n in 0u64..5 {
+            if ((bits >> n) & 1) != 0 { out |= 1u64 << (first + n * 7) }
+        }
+        if (bits & 32) != 0 {
+            let last = if first + 28 <= len { first + 28 } else { first + 21 }
+            out |= 1u64 << last
+        }
+    }
+    (out & 0xffff_ffff).to_u32()
+}
+
+/// The Monday-to-Friday days nearest the days in `nearest`, never leaving the month.
+priv fn nearest_days(nearest: u32, lead: u64, len: u64) -> u32 {
+    let out: u32 = 0
+    let rest = nearest
+    while rest != 0 {
+        let n = rest.trailing_zeros().to_u64()
+        rest &= rest - 1
+        if n > len { continue }
+        let day = if n == 0 { len } else { n }
+        let weekday = (lead + day - 1) % 7
+        if weekday == 6 {
+            day = if day > 1 { day - 1 } else { 3 }
+        } else if weekday == 0 {
+            // The last weekday of the month is before its end; otherwise Monday is nearest.
+            day = if day < len { day + 1 } else { day - 2 }
+        }
+        out |= 1u32 << day.to_u32()
+    }
+    out
+}
+
+/// Whether some month of some year has a matching day.
+priv fn has_a_day(s: Schedule) -> bool {
+    let months = months_of(s)
+    for m in 0u64..12 {
+        if ((months >> m) & 1) == 0 { continue }
+        for lead in 0u64..7 {
+            if month_days(s, lead, longest(m)) != 0 { return true }
+            if m == 1 && month_days(s, lead, 28) != 0 { return true }
+        }
+    }
+    false
+}
+
+/// The most days month `m` can have, with 0 for January.
+priv fn longest(m: u64) -> u64 {
+    if m == 1 { 29 } else if m == 3 || m == 5 || m == 8 || m == 10 { 30 } else { 31 }
+}
+
+/// One month on the calendar.
+@derive(Copy)
+priv struct Page {
+    priv year: i32,
+    /// 0 for January.
+    priv month: u64,
+    /// The day number of the 1st, counted from 1970-01-01.
+    priv first: i64,
+}
+
+priv fn page(year: i32, month: u64) -> Page {
+    let m = std.time.Month((month + 1).to_u8())
+    let first = std.time.days_from_civil(std.time.Date { year, month: m, day: 1 })
+    Page { year, month, first }
+}
+
+/// The matching days of a page whose month is known to match.
+priv fn page_days(s: Schedule, p: Page) -> u32 {
+    let lead = std.i64.rem_floor(p.first + 4, 7).to_u64()
+    let len = if p.month == 1 && !std.time.is_leap(p.year) { 28 } else { longest(p.month) }
+    month_days(s, lead, len)
+}
+
+@inline
+priv fn lowest(bits: u64) -> u64 { bits.trailing_zeros() }
+
+@inline
+priv fn highest(bits: u64) -> u64 { 63 - bits.leading_zeros() }
+
+/// The bits of `bits` above bit `n`.
+@inline
+priv fn above(bits: u64, n: u64) -> u64 { (bits >> (n + 1)) << (n + 1) }
+
+/// The bits of `bits` below bit `n`.
+@inline
+priv fn below(bits: u64, n: u64) -> u64 { bits & ((1u64 << n) - 1) }
+
+/// The first matching time of day at or after `from`, in seconds; [[DAY]] when there is none.
+priv fn time_from(s: Schedule, from: i64) -> i64 {
+    let t = from.to_u64()
+    let hour = t / 3600
+    let minute = t / 60 % 60
+    let hours = s.hours.to_u64()
+    if ((hours >> hour) & 1) != 0 {
+        if ((s.minutes >> minute) & 1) != 0 {
+            let rest = (s.seconds >> (t % 60)) << (t % 60)
+            if rest != 0 { return clock(hour, minute, lowest(rest)) }
+        }
+        let rest = above(s.minutes, minute)
+        if rest != 0 { return clock(hour, lowest(rest), lowest(s.seconds)) }
+    }
+    let rest = above(hours, hour)
+    if rest == 0 { return DAY }
+    clock(lowest(rest), lowest(s.minutes), lowest(s.seconds))
+}
+
+/// The last matching time of day at or before `to`, in seconds; -1 when there is none.
+priv fn time_to(s: Schedule, to: i64) -> i64 {
+    let t = to.to_u64()
+    let hour = t / 3600
+    let minute = t / 60 % 60
+    let hours = s.hours.to_u64()
+    if ((hours >> hour) & 1) != 0 {
+        if ((s.minutes >> minute) & 1) != 0 {
+            let rest = below(s.seconds, t % 60 + 1)
+            if rest != 0 { return clock(hour, minute, highest(rest)) }
+        }
+        let rest = below(s.minutes, minute)
+        if rest != 0 { return clock(hour, highest(rest), highest(s.seconds)) }
+    }
+    let rest = below(hours, hour)
+    if rest == 0 { return -1 }
+    clock(highest(rest), highest(s.minutes), highest(s.seconds))
+}
+
+@inline
+priv fn clock(hour: u64, minute: u64, second: u64) -> i64 {
+    (hour * 3600 + minute * 60 + second).to_i64()
+}
+
+/// The first match after `after` on a calendar without time zones. It goes from one matching
+/// month to the next and never steps through minutes.
+priv fn next_plain(s: Schedule, after: i64) -> Option<i64> {
+    if after >= MAX_TIME { return .None }
+    let t = std.num.max(after + 1, MIN_TIME)
+    let day = std.i64.div_floor(t, DAY)
+    let from = t - day * DAY
+    let date = std.time.civil_from_days(day)
+    let months = months_of(s)
+    let d = date.day.to_i64()
+    let p = Page { year: date.year, month: date.month.to_u64() - 1, first: day - d + 1 }
+    if ((months >> p.month) & 1) != 0 {
+        let days = page_days(s, p).to_u64()
+        if ((days >> date.day.to_u64()) & 1) != 0 {
+            let time = time_from(s, from)
+            if time < DAY { return .Some(day * DAY + time) }
+        }
+        let rest = above(days, date.day.to_u64())
+        if rest != 0 { return .Some(first_run(s, p, rest)) }
+    }
+    while true {
+        let rest = above(months, p.month)
+        if rest != 0 {
+            p = page(p.year, lowest(rest))
+        } else {
+            if p.year >= 9999 { return .None }
+            p = page(p.year + 1, lowest(months))
+        }
+        let days = page_days(s, p).to_u64()
+        if days != 0 { return .Some(first_run(s, p, days)) }
+    }
+    .None
+}
+
+/// The first run on the first of `days`.
+priv fn first_run(s: Schedule, p: Page, days: u64) -> i64 {
+    (p.first + lowest(days).to_i64() - 1) * DAY + clock(lowest(s.hours.to_u64()), lowest(s.minutes), lowest(s.seconds))
+}
+
+/// The last run on the last of `days`.
+priv fn last_run(s: Schedule, p: Page, days: u64) -> i64 {
+    (p.first + highest(days).to_i64() - 1) * DAY + clock(highest(s.hours.to_u64()), highest(s.minutes), highest(s.seconds))
+}
+
+/// The last match before `before` on a calendar without time zones.
+priv fn prev_plain(s: Schedule, before: i64) -> Option<i64> {
+    if before <= MIN_TIME { return .None }
+    let t = std.num.min(before - 1, MAX_TIME)
+    let day = std.i64.div_floor(t, DAY)
+    let to = t - day * DAY
+    let date = std.time.civil_from_days(day)
+    let months = months_of(s)
+    let d = date.day.to_i64()
+    let p = Page { year: date.year, month: date.month.to_u64() - 1, first: day - d + 1 }
+    if ((months >> p.month) & 1) != 0 {
+        let days = page_days(s, p).to_u64()
+        if ((days >> date.day.to_u64()) & 1) != 0 {
+            let time = time_to(s, to)
+            if time >= 0 { return .Some(day * DAY + time) }
+        }
+        let rest = below(days, date.day.to_u64())
+        if rest != 0 { return .Some(last_run(s, p, rest)) }
+    }
+    while true {
+        let rest = below(months, p.month)
+        if rest != 0 {
+            p = page(p.year, highest(rest))
+        } else {
+            if p.year <= 1 { return .None }
+            p = page(p.year - 1, highest(months))
+        }
+        let days = page_days(s, p).to_u64()
+        if days != 0 { return .Some(last_run(s, p, days)) }
+    }
+    .None
+}
+
+/// The first multiple of the interval after `after`.
+priv fn next_interval(s: Schedule, after: i64) -> Option<i64> {
+    if after >= MAX_TIME { return .None }
+    let start = s.minutes.to_i64()
+    let step = s.seconds.to_i64()
+    let from = std.num.max(after, MIN_TIME - 1)
+    let t = start + (std.i64.div_floor(from - start, step) + 1) * step
+    if t > MAX_TIME { .None } else { .Some(t) }
+}
+
+/// The last multiple of the interval before `before`.
+priv fn prev_interval(s: Schedule, before: i64) -> Option<i64> {
+    if before <= MIN_TIME { return .None }
+    let start = s.minutes.to_i64()
+    let step = s.seconds.to_i64()
+    let to = std.num.min(before - 1, MAX_TIME)
+    let t = start + std.i64.div_floor(to - start, step) * step
+    if t < MIN_TIME { .None } else { .Some(t) }
+}

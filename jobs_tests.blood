@@ -1,0 +1,267 @@
+/// Tests for the queue, including random runs against a simple model.
+namespace cron
+
+/// Hands out everything due at `now` as `task@at` words.
+priv fn drain(mut j: Jobs<str>, now: i64) -> str {
+    let out = ""
+    while j.due(now) is .Some(run) {
+        if out.len() > 0 { out.push(" ") }
+        let name = if j.task(run.job) is .Some(task) { "$task" } else { "gone" }
+        out.push("$name@${run.at}")
+    }
+    out
+}
+
+test "jobs come out when they are due, earliest first" {
+    let j: Jobs<str> = Jobs.new()
+    assert j.is_empty() && j.next_wake() == .None && j.wait(0, 60) == 60
+    let a = j.add("*/2 * * * *", "even", 0)?
+    let b = j.add("* * * * *", "all", 0)?
+    let c = j.add("@every 90s", "often", 5)?
+    assert j.len() == 3 && j.next_wake() == .Some(60) && j.wait(10, 1000) == 50 && j.wait(10, 20) == 20
+    assert drain(mut j, 59) == "" && j.wait(61, 1000) == 0
+    assert drain(mut j, 60) == "all@60"
+    assert drain(mut j, 95) == "often@95"
+    assert drain(mut j, 120) == "even@120 all@120"
+    assert drain(mut j, 120) == ""
+    assert j.next_run(a) == .Some(240) && j.next_run(b) == .Some(180) && j.next_run(c) == .Some(185)
+    assert j.remove(b) == .Some("all") && j.remove(b) == .None
+    assert !j.contains(b) && j.task(b) is .None && j.next_run(b) == .None && j.schedule(b) == .None
+    assert drain(mut j, 185) == "often@185"
+    let d = j.add("* * * * *", "new", 200)?
+    assert d != b && !j.contains(b) && j.contains(d)
+    assert (try { j.add("x", "bad", 0)?; false } catch { e => e.kind == .FieldCount }) && j.len() == 3
+}
+
+test "missed runs become one, or all are caught up" {
+    let j: Jobs<str> = Jobs.new()
+    let hourly = parse("@hourly")?
+    j.add_with(hourly, "one", 0, Options {})
+    j.add_with(hourly, "all", 0, Options { catch_up: true })
+    j.add_with(hourly, "fresh", 0, Options { max_late: 60 })
+    j.add_with(hourly, "recent", 0, Options { catch_up: true, max_late: 4000 })
+    assert drain(mut j, 11_000) == "one@10800 all@3600 all@7200 recent@7200 all@10800 recent@10800"
+    assert drain(mut j, 14_430) == "one@14400 all@14400 fresh@14400 recent@14400"
+    let solo: Jobs<str> = Jobs.new()
+    solo.add("@hourly", "x", 0)?
+    let .Some(run) = solo.due(11_000) else { fail std.NotFound {} }
+    assert run.at == 10_800 && run.since == 3600 && !run.last
+}
+
+test "limits, pauses and new schedules" {
+    let j: Jobs<str> = Jobs.new()
+    let a = j.add_with(parse("* * * * *")?, "twice", 0, Options { limit: 2 })
+    assert drain(mut j, 60) == "twice@60" && j.contains(a)
+    let .Some(run) = j.due(120) else { fail std.NotFound {} }
+    // The task can still be read after its last run, and goes away at the next call.
+    assert run.last && j.task(run.job) is .Some(_) && j.next_run(a) == .None
+    assert !j.pause(a) && !j.resume(a, 120) && j.reschedule(a, parse("@hourly")?, 120) && j.next_run(a) == .None
+    assert j.due(120) == .None && !j.contains(a) && j.is_empty() && j.next_wake() == .None
+
+    let b = j.add("* * * * *", "b", 0)?
+    assert j.pause(b) && !j.pause(b) && j.is_paused(b) && j.next_wake() == .None && j.len() == 1
+    assert drain(mut j, 1000) == ""
+    assert j.reschedule(b, parse("*/5 * * * *")?, 1000) && j.next_run(b) == .None
+    assert j.resume(b, 1000) && !j.resume(b, 1000) && j.next_run(b) == .Some(1200)
+    assert j.reschedule(b, parse("@every 7s")?, 1000) && j.next_run(b) == .Some(1007)
+    assert j.schedule(b) is .Some(_)
+    j.restart(5000)
+    assert drain(mut j, 5000) == "" && j.next_wake() == .Some(5004)
+    let i: u64 = 0
+    assert j.each(mut i) == .Some(b) && j.each(mut i) == .None
+}
+
+test "a job removed after its last run does not take the next one with it" {
+    let j: Jobs<str> = Jobs.new()
+    let a = j.add_with(parse("* * * * *")?, "a", 0, Options { limit: 1 })
+    assert j.due(60) is .Some(_)
+    assert j.remove(a) == .Some("a")
+    let b = j.add("* * * * *", "b", 60)?
+    assert j.contains(b) && drain(mut j, 120) == "b@120" && j.len() == 1
+}
+
+test "spread moves jobs by a steady delay" {
+    let j: Jobs<str> = Jobs.new()
+    let daily = parse("@daily")?
+    let seen: Vec<bool> = [false for _ in 0..301]
+    let jobs: Vec<Job> = []
+    for i in 0u64..2000 {
+        jobs.push(j.add_with(daily, "x", 0, Options { spread: 300, key: key("job $i") }))
+    }
+    let first: i64 = 0
+    let now: i64 = 0
+    let count: u64 = 0
+    while count < 2000 {
+        let .Some(wake) = j.next_wake() else { break }
+        now = wake
+        if first == 0 { first = wake }
+        while j.due(now) is .Some(run) {
+            assert run.at == DAY && run.since == DAY && now >= DAY && now <= DAY + 300
+            seen[(now - DAY).to_u64()] = true
+            count += 1
+        }
+    }
+    let used: u64 = 0
+    for s in seen { if s { used += 1 } }
+    assert used > 280 && first < DAY + 5
+    // The same key gives the same delay in another queue.
+    let other: Jobs<str> = Jobs.new()
+    other.add_with(daily, "x", 0, Options { spread: 300, key: key("job 7") })
+    assert other.next_wake() == .Some(DAY + delay_for(key("job 7"), 300).to_i64())
+    assert delay_for(9, 0) == 0 && delay_for(9, 0xffff_ffff) != delay_for(10, 0xffff_ffff)
+}
+
+test "each job has its own zone" {
+    let j: Jobs<str> = Jobs.new()
+    let nine = parse("0 9 * * *")?
+    let berlin = Options { zone: Zone.parse(BERLIN)? }
+    j.add_with(nine, "utc", at("2026-07-01T00:00:00")?, Options {})
+    j.add_with(nine, "berlin", at("2026-07-01T00:00:00")?, berlin)
+    j.add_with(nine, "again", at("2026-07-01T00:00:00")?, berlin)
+    assert j.zones.len() == 2
+    assert drain(mut j, at("2026-07-01T07:00:00")?).starts_with("berlin@") && j.next_wake() == .Some(at("2026-07-01T09:00:00")?)
+}
+
+/// One job of the model.
+priv struct Known {
+    job: Job,
+    schedule: Schedule,
+    options: Options,
+    delay: i64,
+    at: i64,
+    left: u32,
+    paused: bool,
+}
+
+/// What the queue should hand out next at `now`, found by looking at every job and every run.
+priv fn expect_run(mut known: Vec<Known>, now: i64) -> Option<(Job, i64, i64)> {
+    while true {
+        let best: Option<u64> = .None
+        for i in 0..known.len() {
+            let k = known[i]
+            if k.paused || k.left == 0 || k.at + k.delay > now { continue }
+            if best is .Some(b) {
+                let o = known[b]
+                if (k.at + k.delay, k.job.slot) >= (o.at + o.delay, o.job.slot) { continue }
+            }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { return .None }
+        let zone = known[i].options.zone
+        let at = known[i].at
+        let since = at
+        let after = known[i].schedule.next_in(at, zone) ?? MAX_TIME
+        while !known[i].options.catch_up && after + known[i].delay <= now {
+            at = after
+            after = known[i].schedule.next_in(at, zone) ?? MAX_TIME
+        }
+        let late = now - known[i].delay - at
+        known[i].at = after
+        if known[i].options.max_late > 0 && late > known[i].options.max_late.to_i64() { continue }
+        if known[i].options.limit > 0 { known[i].left -= 1 }
+        return .Some((known[i].job, at, since))
+    }
+    .None
+}
+
+test "the queue agrees with a simple model" (seed: u64) {
+    let d = Dice { state: seed * 17 + 2 }
+    let texts = ["* * * * *", "*/7 * * * *", "0 * * * *", "30 2 * * *", "@every 95s", "0 0 * * MON", "*/20 */5 * * * *", "15 3 L * *"]
+    let zones = [Zone.utc(), Zone.parse(BERLIN)?, Zone.fixed(-12_600)]
+    let j: Jobs<u64> = Jobs.new()
+    let known: Vec<Known> = []
+    let now = 1_774_000_000 + roll(mut d, 2_000_000).to_i64()
+    let handed: u64 = 0
+    for step in 0u64..3000 {
+        let action = roll(mut d, 10)
+        if action < 3 && known.len() < 60 {
+            let s = parse(texts[roll(mut d, texts.len())])?
+            let options = Options {
+                zone: zones[roll(mut d, 3)],
+                catch_up: roll(mut d, 3) == 0,
+                max_late: if roll(mut d, 3) == 0 { roll(mut d, 5000).to_u32() } else { 0 },
+                spread: if roll(mut d, 3) == 0 { 500 } else { 0 },
+                key: step + 1,
+                limit: if roll(mut d, 3) == 0 { 1 + roll(mut d, 20).to_u32() } else { 0 },
+            }
+            let job = j.add_with(s, step, now, options)
+            let schedule = if s.is_interval() { s.anchored(now) } else { s }
+            known.push(Known {
+                job,
+                schedule,
+                options,
+                delay: delay_for(step + 1, options.spread).to_i64(),
+                at: schedule.next_in(now, options.zone) ?? MAX_TIME,
+                left: if options.limit == 0 { 1 } else { options.limit },
+                paused: false,
+            })
+        } else if action == 3 && known.len() > 0 {
+            let i = roll(mut d, known.len())
+            assert j.remove(known[i].job) is .Some(_)
+            known.swap_remove(i)?
+        } else if action == 4 && known.len() > 0 {
+            let i = roll(mut d, known.len())
+            if known[i].paused {
+                assert j.resume(known[i].job, now)
+                known[i].paused = false
+                known[i].at = known[i].schedule.next_in(now, known[i].options.zone) ?? MAX_TIME
+            } else {
+                assert j.pause(known[i].job)
+                known[i].paused = true
+            }
+        } else {
+            now += roll(mut d, if roll(mut d, 20) == 0 { 200_000 } else { 300 }).to_i64()
+            while true {
+                let want = expect_run(mut known, now)
+                let got = j.due(now)
+                let .Some(run) = got else {
+                    assert want is .None
+                    break
+                }
+                assert want == .Some((run.job, run.at, run.since))
+                handed += 1
+            }
+            known.retain({ k => k.left > 0 })
+        }
+        assert j.len() == known.len()
+        let wake: Option<i64> = .None
+        for k in known {
+            assert j.next_run(k.job) == (if k.paused { .None } else { .Some(k.at) })
+            if !k.paused && (wake is .None || k.at + k.delay < (wake ?? 0)) { wake = .Some(k.at + k.delay) }
+        }
+        assert j.next_wake() == wake
+    }
+    assert handed > 1000
+}
+
+test "a warm queue does not allocate" {
+    let j: Jobs<u64> = Jobs.new()
+    let berlin = Zone.parse(BERLIN)?
+    let s = parse("*/5 * * * *")?
+    let names: Vec<Job> = Vec.with_capacity(1000)
+    for i in 0u64..1000 { names.push(j.add_with(s, i, i.to_i64(), Options { zone: berlin, spread: 100 })) }
+    let before = std.perf.heap_allocs()
+    let now: i64 = 1000
+    let runs: u64 = 0
+    for i in 0u64..1000 {
+        now = j.next_wake() ?? now
+        while j.due(now) is .Some(_) { runs += 1 }
+        let _ = j.remove(names[i])
+        names[i] = j.add("0 */2 * * MON-FRI", i, now)?
+        j.pause(names[i])
+        j.resume(names[i], now)
+    }
+    assert std.perf.heap_allocs() == before
+    assert runs > 1000 && j.len() == 1000
+}
+
+test "memory per job is small" {
+    let j: Jobs<u32> = Jobs.new()
+    j.reserve(1000)
+    let bytes = j.memory()
+    let before = std.perf.heap_allocs()
+    for i in 0u32..1000 { j.add("* * * * *", i, 0)? }
+    assert std.perf.heap_allocs() == before && j.memory() == bytes
+    // 72 for the job, 12 in the queue and 8 for the task. The rest is one zone and rounding.
+    assert std.mem.size_of<Option<u32>>() == 8 && bytes >= 1000 * 92 && bytes < 1000 * 92 + 200
+}

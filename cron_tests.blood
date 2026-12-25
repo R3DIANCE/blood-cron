@@ -1,0 +1,662 @@
+/// Tests for expressions, errors, text and runs, with random comparisons against slow code that
+/// walks minute by minute.
+namespace cron
+
+priv const BERLIN: str = "CET-1CEST,M3.5.0,M10.5.0/3"
+priv const NEW_YORK: str = "EST5EDT,M3.2.0,M11.1.0"
+
+/// Small deterministic random numbers.
+@derive(Copy)
+priv struct Dice {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % sides
+}
+
+/// Unix seconds of a time written as `2026-03-29T01:00:00`, in UTC.
+priv fn at(text: str) -> i64 fails { std.Malformed } {
+    let clock = std.time.parse_rfc3339("1970-01-01${text[10 ..]}Z")?.ns / 1_000_000_000
+    std.time.days_from_civil(std.time.parse_date(text[0 .. 10])?) * DAY + clock
+}
+
+/// A moment as `2026-03-29T01:00:00`, or `none`.
+priv fn iso(t: Option<i64>) -> str {
+    match t {
+        .Some(moment) => "${Zone.utc().local(moment)}",
+        .None => "none",
+    }
+}
+
+/// The error of `text`, or `ok`.
+priv fn refusal(text: str) -> str {
+    try { "ok ${parse(text)?}" } catch { e => "$e" }
+}
+
+priv fn zone_refusal(text: str) -> str {
+    try {
+        let _ = Zone.parse(text)?
+        "ok"
+    } catch { e => "$e" }
+}
+
+test "a schedule is a small value" {
+    assert std.mem.size_of<Schedule>() == 40
+    assert std.mem.size_of<Zone>() == 24
+    assert std.mem.size_of<Slot>() == 72
+    assert std.mem.size_of<Job>() == 8
+}
+
+test "next run of known expressions" {
+    let from = "2026-01-15T10:30:20"
+    let table: Vec<(str, str)> = [
+        ("* * * * *", "2026-01-15T10:31:00"),
+        ("30 10 * * *", "2026-01-16T10:30:00"),
+        ("31 10 * * *", "2026-01-15T10:31:00"),
+        ("*/15 * * * *", "2026-01-15T10:45:00"),
+        ("0 9 * * MON-FRI", "2026-01-16T09:00:00"),
+        ("0 0 1 * *", "2026-02-01T00:00:00"),
+        ("0 0 29 2 *", "2028-02-29T00:00:00"),
+        ("0 0 31 * *", "2026-01-31T00:00:00"),
+        ("0 12 * * SUN", "2026-01-18T12:00:00"),
+        ("0 12 * * 7", "2026-01-18T12:00:00"),
+        ("59 23 31 12 *", "2026-12-31T23:59:00"),
+        ("0 0 13 * FRI", "2026-01-16T00:00:00"),
+        ("*/20 * * * * *", "2026-01-15T10:30:40"),
+        ("20 30 10 * * *", "2026-01-16T10:30:20"),
+        ("0 22-2 * * *", "2026-01-15T22:00:00"),
+        ("0 0 L * *", "2026-01-31T00:00:00"),
+        ("0 0 L-3 2 *", "2026-02-25T00:00:00"),
+        ("0 0 LW * *", "2026-01-30T00:00:00"),
+        ("0 0 1W 8 *", "2026-08-03T00:00:00"),
+        ("0 0 31W 5 *", "2026-05-29T00:00:00"),
+        ("0 0 17W * *", "2026-01-16T00:00:00"),
+        ("0 0 * * FRI#2", "2026-02-13T00:00:00"),
+        ("0 0 * * FRIL", "2026-01-30T00:00:00"),
+        ("0 0 * * MON#5", "2026-03-30T00:00:00"),
+        ("0 0 ? * 1", "2026-01-19T00:00:00"),
+        ("@yearly", "2027-01-01T00:00:00"),
+        ("@monthly", "2026-02-01T00:00:00"),
+        ("@weekly", "2026-01-18T00:00:00"),
+        ("@daily", "2026-01-16T00:00:00"),
+        ("@hourly", "2026-01-15T11:00:00"),
+        ("@every 90s", "2026-01-15T10:31:30"),
+        ("@every 1d", "2026-01-16T00:00:00"),
+    ]
+    for (text, want) in table {
+        let s = parse(text)?
+        std.test.assert_eq(text, iso(s.next(at(from)?)), want)
+        // The run before the next one is not after the start, and leads to the same next run.
+        let .Some(run) = s.next(at(from)?) else { fail std.NotFound {} }
+        assert s.matches(run) && !s.matches(run + 1)
+        let .Some(before) = s.prev(run) else { fail std.NotFound {} }
+        assert before <= at(from)? && s.next(before) == .Some(run)
+    }
+}
+
+test "previous run of known expressions" {
+    let from = at("2026-03-01T00:00:00")?
+    assert iso(parse("* * * * *")?.prev(from)) == "2026-02-28T23:59:00"
+    assert iso(parse("* * * * * *")?.prev(from)) == "2026-02-28T23:59:59"
+    assert iso(parse("0 0 29 2 *")?.prev(from)) == "2024-02-29T00:00:00"
+    assert iso(parse("30 6 L 12 *")?.prev(from)) == "2025-12-31T06:30:00"
+    assert iso(parse("0 0 1 3 *")?.prev(from)) == "2025-03-01T00:00:00"
+    assert iso(parse("@every 7s")?.prev(8)) == "1970-01-01T00:00:07"
+    assert iso(parse("@every 7s")?.prev(0)) == "1969-12-31T23:59:53"
+}
+
+test "day of month and day of week follow the classic rule" {
+    // Both restricted: either is enough. Friday the 2nd, Tuesday the 13th.
+    let either = parse("0 0 13 * FRI")?
+    assert either.matches(at("2026-01-02T00:00:00")?) && either.matches(at("2026-01-13T00:00:00")?)
+    assert !either.matches(at("2026-01-14T00:00:00")?)
+    // One starts with a star: both must match.
+    let both = parse("0 0 */2 * MON")?
+    assert iso(both.next(at("2026-01-01T00:00:00")?)) == "2026-01-05T00:00:00"
+    assert iso(both.next(at("2026-01-05T00:00:00")?)) == "2026-01-19T00:00:00"
+    // Friday the 13th needs a star that keeps every value of its own field out of the way.
+    assert parse("0 0 1-31 * MON")? == parse("0 0 * * *")?
+    assert parse("0 0 1-7 * *")? != parse("0 0 1-7 * MON")?
+}
+
+test "rare days are found across centuries" {
+    // 29 February on a Monday, with 2100 not a leap year.
+    let s = parse("0 0 */28 2 MON#5")?
+    assert iso(s.next(at("2026-01-01T00:00:00")?)) == "2044-02-29T00:00:00"
+    let leap = parse("0 0 29 2 *")?
+    assert iso(leap.next(at("2096-03-01T00:00:00")?)) == "2104-02-29T00:00:00"
+    assert iso(leap.prev(at("2104-02-29T00:00:00")?)) == "2096-02-29T00:00:00"
+}
+
+test "the ends of time are safe" {
+    let s = parse("* * * * * *")?
+    assert s.next(MAX_TIME) == .None && s.next(std.i64.MAX) == .None
+    assert s.next(std.i64.MIN) == .Some(MIN_TIME) && s.next(MAX_TIME - 1) == .Some(MAX_TIME)
+    assert s.prev(MIN_TIME) == .None && s.prev(std.i64.MIN) == .None
+    assert s.prev(std.i64.MAX) == .Some(MAX_TIME)
+    assert !s.matches(std.i64.MIN) && !s.matches(std.i64.MAX) && s.matches(MIN_TIME) && s.matches(MAX_TIME)
+    let leap = parse("0 0 29 2 *")?
+    assert iso(leap.next(at("9996-03-01T00:00:00")?)) == "none"
+    assert leap.prev(at("0004-02-29T00:00:00")?) == .None
+    let every = Schedule.every(0xffff_ffff)
+    assert every.next(std.i64.MAX) == .None && every.prev(std.i64.MIN) == .None
+    assert every.next(std.i64.MIN) is .Some(_) && every.prev(std.i64.MAX) is .Some(_)
+    let berlin = Zone.parse(BERLIN)?
+    assert s.next_in(std.i64.MAX, berlin) == .None && s.prev_in(std.i64.MIN, berlin) == .None
+    assert s.next_in(std.i64.MIN, berlin) == .Some(MIN_TIME)
+    assert leap.next_in(at("9996-03-01T00:00:00")?, berlin) == .None
+    assert leap.prev_in(at("0004-01-01T00:00:00")?, berlin) == .None
+    assert berlin.offset_at(std.i64.MAX) == 3600 && berlin.offset_at(std.i64.MIN) == 3600
+}
+
+test "errors say what is wrong and where" {
+    let table: Vec<(str, str)> = [
+        ("", "expression, column 1: the expression is empty"),
+        ("  ", "expression, column 1: the expression is empty"),
+        ("* * * *", "expression, column 8: expected 5 fields, or 6 with seconds first, but found 4"),
+        ("* * * * * * 2026", "expression, column 13: expected 5 fields, or 6 with seconds first, but found 7"),
+        ("60 * * * *", "minute, column 1: 60 is outside 0 to 59"),
+        ("0 24 * * *", "hour, column 3: 24 is outside 0 to 23"),
+        ("0 0 0 * *", "day of month, column 5: 0 is outside 1 to 31"),
+        ("0 0 * 13 *", "month, column 7: 13 is outside 1 to 12"),
+        ("0 0 * * 8", "day of week, column 9: 8 is outside 0 to 7"),
+        ("1-99 * * * *", "minute, column 3: 99 is outside 0 to 59"),
+        ("99999999999999999999 * * * *", "minute, column 1: 9999999999 is outside 0 to 59"),
+        ("*/0 * * * *", "minute, column 3: a step must be at least 1"),
+        ("*/90 * * * *", "minute, column 3: a step of 90 is longer than the whole field; use @every for a longer interval"),
+        ("*/ * * * *", "minute, column 3: expected a value"),
+        ("1,,2 * * * *", "minute, column 3: expected a value"),
+        ("1, * * * *", "minute, column 3: expected a value"),
+        ("5- * * * *", "minute, column 3: expected a value"),
+        ("-5 * * * *", "minute, column 1: expected a value"),
+        ("5x * * * *", "minute, column 2: unexpected character"),
+        ("*5 * * * *", "minute, column 2: unexpected character"),
+        ("? * * * *", "minute, column 1: unexpected character"),
+        ("L * * * *", "minute, column 1: unexpected character"),
+        ("é * * * *", "minute, column 1: unexpected character"),
+        ("0 0 * FOO *", "month, column 7: unknown name; months are JAN to DEC"),
+        ("0 0 * * MOO", "day of week, column 9: unknown name; weekdays are SUN to SAT"),
+        ("0 0 * * MONDAY", "day of week, column 12: unexpected character"),
+        ("0 0 * * L", "day of week, column 9: L needs a weekday, such as FRIL for the last Friday; for Saturday write SAT"),
+        ("0 0 * * MON#6", "day of week, column 13: unexpected character"),
+        ("0 0 L-31 * *", "day of month, column 7: 31 is outside 1 to 31"),
+        ("0 0 31 2 *", "day of month, column 5: no month has such a day, so this would never run"),
+        ("0 0 30 2 *", "day of month, column 5: no month has such a day, so this would never run"),
+        ("0 0 31 4,6,9,11 *", "day of month, column 5: no month has such a day, so this would never run"),
+        ("0 0 31W 2 *", "day of month, column 5: no month has such a day, so this would never run"),
+        ("0 0 */31 * SUN#2", "day of month, column 5: no month has such a day, so this would never run"),
+        ("@reboot", "expression, column 1: @reboot is not a time; run the task when your program starts"),
+        ("@often", "expression, column 1: unknown macro; use @yearly, @monthly, @weekly, @daily, @hourly or @every"),
+        ("@daily *", "expression, column 8: expected 5 fields, or 6 with seconds first, but found 2"),
+        ("@every", "expression, column 7: expected a length such as 90s or 1h30m, with d, h, m and s in that order"),
+        ("@every 0s", "expression, column 8: expected a length such as 90s or 1h30m, with d, h, m and s in that order"),
+        ("@every 5", "expression, column 9: expected a length such as 90s or 1h30m, with d, h, m and s in that order"),
+        ("@every 5m1h", "expression, column 11: expected a length such as 90s or 1h30m, with d, h, m and s in that order"),
+        ("@every 99999d", "expression, column 8: expected a length such as 90s or 1h30m, with d, h, m and s in that order"),
+    ]
+    for (text, want) in table { std.test.assert_eq(text, refusal(text), want) }
+    let long = ""
+    for _ in 0..1025 { long.push("*") }
+    assert refusal(long) == "expression, column 1025: the expression is longer than 1024 bytes"
+    let e = try { parse("0 25 * * *")?; Error { kind: .Empty, field: .Zone, at: 0 } } catch { e => e }
+    assert e.kind == .OutOfRange && e.field == .Hour && e.at == 2 && e.value == 25
+    assert e.point("0 25 * * *") == "0 25 * * *\n  ^ hour, column 3: 25 is outside 0 to 23"
+}
+
+test "random text never traps" (seed: u64) {
+    let d = Dice { state: seed }
+    let marks: [u8] = "0123456789*/,-LW#? @sSmMfFrRiI:<>.Mm\t"
+    for _ in 0..4000 {
+        let text = ""
+        for _ in 0..roll(mut d, 24) { text.push_byte(marks[roll(mut d, marks.len())] & 127) }
+        let refused = refusal(text)
+        if !refused.starts_with("ok") {
+            assert refused.len() > 10
+            continue
+        }
+        let s = parse(text)?
+        assert parse("$s")? == s
+        assert s.describe().len() > 5
+        assert zone_refusal(text).len() > 1
+    }
+}
+
+test "expressions are printed in one short form" {
+    let table: Vec<(str, str)> = [
+        ("* * * * *", "* * * * *"),
+        ("0-59 0-23 1-31 1-12 0-7", "* * * * *"),
+        ("0 0 * * MON,TUE,WED,THU,FRI", "0 0 * * 1-5"),
+        ("0 0 * * FRI-MON", "0 0 * * 0,1,5,6"),
+        ("0,15,30,45 * * * *", "*/15 * * * *"),
+        ("0,30 * * * *", "*/30 * * * *"),
+        ("5/10 * * * *", "5/10 * * * *"),
+        ("5,6 1,2,3,9 * * *", "5,6 1-3,9 * * *"),
+        ("0 22-2 * * *", "0 0-2,22,23 * * *"),
+        ("0 0 * NOV-FEB *", "0 0 * 1,2,11,12 *"),
+        ("0 0 * * * *", "0 * * * *"),
+        ("*/10 * * * * *", "*/10 * * * * *"),
+        ("0 0 1/2 * MON", "0 0 1/2 * 1"),
+        ("0 0 */2 * MON", "0 0 */2 * 1"),
+        ("0 0 */10,5 * MON", "0 0 */10,5 * 1"),
+        ("0 0 5-9 * */2", "0 0 5-9 * */2"),
+        ("0 0 l,LW,l-3,15w * *", "0 0 L,L-3,LW,15W * *"),
+        ("0 0 * * fri#2,MON#1,5L", "0 0 * * 1#1,5#2,5L"),
+        ("0 0 * * FRI,FRIL", "0 0 * * 5"),
+        ("0 0 * * MON#1,MON#2,MON#3,MON#4,MON#5", "0 0 * * 1"),
+        ("0 0 L * MON", "0 0 L * 1"),
+        ("@weekly", "0 0 * * 0"),
+        ("@every 5400s", "@every 1h30m"),
+        ("@EVERY 1d1s", "@every 1d1s"),
+        ("  1   2\t3 4 5 ", "1 2 3 4 5"),
+    ]
+    for (text, want) in table {
+        let s = parse(text)?
+        std.test.assert_eq(text, "$s", want)
+        assert parse(want)? == s
+    }
+}
+
+test "schedules read well in English" {
+    let table: Vec<(str, str)> = [
+        ("* * * * *", "Every minute"),
+        ("* * * * * *", "Every second"),
+        ("*/15 * * * *", "Every 15 minutes"),
+        ("0 9 * * MON-FRI", "At 09:00, Monday to Friday"),
+        ("30 6,18 * * *", "At 06:30 and 18:30, every day"),
+        ("5 0 0 * * *", "At 00:00:05, every day"),
+        ("0 * * * *", "At minute 0 of every hour"),
+        ("*/10 9-17 * * *", "Every 10 minutes, from 09:00 to 17:59"),
+        ("*/10 22-2 * * *", "Every 10 minutes, from 22:00 to 02:59"),
+        ("0 */2 * * *", "At minute 0, every 2 hours from 00:00"),
+        ("5,35 1,5,9 * * *", "At minutes 5 and 35, in hours 1, 5 and 9"),
+        ("30 * * * * *", "At second 30 of every minute"),
+        ("*/5 0-9 * * * *", "Every 5 seconds, at minutes 0 to 9 of every hour"),
+        ("0 0 1,15 * *", "At 00:00, on days 1 and 15 of the month"),
+        ("0 0 L * *", "At 00:00, on the last day of the month"),
+        ("0 0 L-1,L-3 * *", "At 00:00, on the day 1 day before the last and the day 3 days before the last of the month"),
+        ("0 0 LW JAN *", "At 00:00, on the last working day of the month, in January"),
+        ("0 0 15W 1-3,6 *", "At 00:00, on the working day nearest day 15 of the month, in January to March and June"),
+        ("0 0 * * SAT,SUN", "At 00:00, Saturday and Sunday"),
+        ("0 0 * * FRI-SUN", "At 00:00, Friday to Sunday"),
+        ("0 0 * * TUE#2,FRIL", "At 00:00, the 2nd Tuesday and the last Friday"),
+        ("0 0 13 * FRI", "At 00:00, on day 13 of the month, or on Friday"),
+        ("0 0 */2 * MON", "At 00:00, on days 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29 and 31 of the month, if it is also Monday"),
+        ("@every 1h30m", "Every 1 hour and 30 minutes"),
+        ("@every 1h", "Every hour"),
+        ("@every 90s", "Every 1 minute and 30 seconds"),
+    ]
+    for (text, want) in table { std.test.assert_eq(text, parse(text)?.describe(), want) }
+}
+
+/// A random expression next to plain lists of what it selects.
+priv struct Plan {
+    text: str = "",
+    sets: Vec<Vec<bool>> = [],
+    star_day: bool = false,
+    star_week: bool = false,
+    /// `L`, `L-n`, `LW` and `nW`, as (kind, n).
+    day_rules: Vec<(u64, u64)> = [],
+    /// `w#n` with n from 1 to 5, and `wL` with n 6.
+    week_rules: Vec<(u64, u64)> = [],
+}
+
+/// Adds a random field with values from `low` to `high`.
+priv fn add_field(mut p: Plan, mut d: Dice, low: u64, high: u64, field: u64) {
+    if p.text.len() > 0 { p.text.push(" ") }
+    let on: Vec<bool> = [false for _ in 0..high + 1]
+    let star = false
+    let items = 1 + roll(mut d, 3)
+    for i in 0..items {
+        if i > 0 { p.text.push(",") }
+        let kind = roll(mut d, 10)
+        let a = low + roll(mut d, high - low + 1)
+        let b = low + roll(mut d, high - low + 1)
+        let step = 1 + roll(mut d, high - low + 1)
+        if kind < 2 {
+            if i == 0 { star = true }
+            p.text.push(if step == 1 { "*" } else { "*/$step" })
+            for v in low..high + 1 { if (v - low) % step == 0 { on[v] = true } }
+        } else if kind == 2 {
+            p.text.push("$a-$b/$step")
+            // Walks the range value by value, over the end if it has to.
+            let v = a
+            let n: u64 = 0
+            while true {
+                if n % step == 0 { on[v] = true }
+                if v == b { break }
+                v = if v == high { low } else { v + 1 }
+                n += 1
+            }
+        } else if kind == 3 && field == 3 {
+            let rule = roll(mut d, 4)
+            let n = 1 + roll(mut d, 28)
+            p.text.push(match rule { 0 => "L", 1 => "L-$n", 2 => "LW", _ => "${n}W" })
+            p.day_rules.push((rule, n))
+        } else if kind < 6 && field == 5 {
+            let n = 1 + roll(mut d, 6)
+            p.text.push(if n == 6 { "${a}L" } else { "$a#$n" })
+            p.week_rules.push((a, n))
+        } else {
+            p.text.push("$a")
+            on[a] = true
+        }
+    }
+    if field == 3 { p.star_day = star }
+    if field == 5 { p.star_week = star }
+    p.sets.push(move on)
+}
+
+priv fn random_plan(mut d: Dice) -> Plan {
+    let p = Plan {}
+    add_field(mut p, mut d, 0, 59, 1)
+    add_field(mut p, mut d, 0, 23, 2)
+    if roll(mut d, 3) == 0 { star_field(mut p, 31, 3) } else { add_field(mut p, mut d, 1, 31, 3) }
+    if roll(mut d, 2) == 0 { star_field(mut p, 12, 4) } else { add_field(mut p, mut d, 1, 12, 4) }
+    if roll(mut d, 3) == 0 { star_field(mut p, 6, 5) } else { add_field(mut p, mut d, 0, 6, 5) }
+    p
+}
+
+priv fn star_field(mut p: Plan, high: u64, field: u64) {
+    p.text.push(" *")
+    p.sets.push([true for _ in 0..high + 1])
+    if field == 3 { p.star_day = true }
+    if field == 5 { p.star_week = true }
+}
+
+/// Whether the plan holds for a date, worked out from the calendar alone.
+priv fn plan_day(p: Plan, date: std.time.Date) -> bool {
+    if !p.sets[3][date.month.to_u64()] { return false }
+    let day = date.day.to_u64()
+    let len = std.time.days_in_month(date.year, date.month).to_u64()
+    let by_day = p.sets[2][day]
+    for (rule, n) in p.day_rules {
+        if rule == 0 && day == len { by_day = true }
+        if rule == 1 && day + n == len { by_day = true }
+        if rule == 2 && nearest_workday(date, len) == day { by_day = true }
+        if rule == 3 && n <= len && nearest_workday(date, n) == day { by_day = true }
+    }
+    let w = weekday_number(date)
+    let by_week = p.sets[4][w]
+    for (weekday, n) in p.week_rules {
+        if weekday != w { continue }
+        if n == 6 && day + 7 > len { by_week = true }
+        if n < 6 && (day + 6) / 7 == n { by_week = true }
+    }
+    if !p.star_day && !p.star_week { by_day || by_week } else { by_day && by_week }
+}
+
+priv fn weekday_number(date: std.time.Date) -> u64 {
+    std.i64.rem_floor(std.time.days_from_civil(date) + 4, 7).to_u64()
+}
+
+/// The Monday-to-Friday day of the same month with the smallest distance to day `n`. For the
+/// last day of the month that is the last such day, and a Friday wins from a Saturday.
+priv fn nearest_workday(date: std.time.Date, n: u64) -> u64 {
+    let len = std.time.days_in_month(date.year, date.month).to_u64()
+    let best: u64 = 0
+    let distance: u64 = 99
+    for day in 1..len + 1 {
+        let w = weekday_number(std.time.Date { year: date.year, month: date.month, day: std.time.Day(day.to_u8()) })
+        if w == 0 || w == 6 { continue }
+        let away = if day > n { day - n } else { n - day }
+        if away < distance {
+            best = day
+            distance = away
+        }
+    }
+    best
+}
+
+/// The same for a day counted from 1970. Not inlined: in a loop over days, a release build on
+/// Windows turns the date arithmetic of `std` into a 128-bit division that is not linked there.
+@inline(never)
+priv fn plan_day_number(p: Plan, day: i64) -> bool { plan_day(p, std.time.civil_from_days(day)) }
+
+/// Whether the plan holds at a local time, in minutes since 1970.
+priv fn plan_minute(p: Plan, minute: i64) -> bool {
+    let of_day = std.i64.rem_floor(minute, 1440).to_u64()
+    if !p.sets[0][of_day % 60] || !p.sets[1][of_day / 60] { return false }
+    plan_day(p, std.time.civil_from_days(std.i64.div_floor(minute, 1440)))
+}
+
+test "next and prev agree with a walk over every minute" (seed: u64) {
+    let d = Dice { state: seed * 77 + 5 }
+    let tried: u64 = 0
+    let runs: u64 = 0
+    while tried < 60 {
+        let p = random_plan(mut d)
+        let parsed: Option<Schedule> = try { .Some(parse(p.text)?) } catch { e => {
+            assert e.kind == .NeverRuns
+            .None
+        } }
+        let start = 20_000_000 + roll(mut d, 40_000_000).to_i64()
+        let .Some(s) = parsed else {
+            // Refused as impossible: no day of 40 years may match.
+            let first = start / 1440
+            for day in first..first + 14_610 { assert !plan_day_number(p, day) }
+            tried += 1
+            continue
+        }
+        assert parse("$s")? == s
+        let expected = s.next(start * 60 - 1)
+        let last: Option<i64> = .None
+        for minute in start..start + 5000 {
+            if !plan_minute(p, minute) { continue }
+            std.test.assert_eq("next ${p.text}", iso(expected), iso(.Some(minute * 60)))
+            std.test.assert_eq("prev ${p.text}", iso(s.prev(minute * 60)), iso(if last is .Some(_) { last } else { s.prev(start * 60) }))
+            last = .Some(minute * 60)
+            expected = s.next(minute * 60)
+            runs += 1
+        }
+        if expected is .Some(t) { assert t >= (start + 5000) * 60 }
+        tried += 1
+    }
+    assert runs > 100
+}
+
+test "days agree with a walk over 12 years" (seed: u64) {
+    let d = Dice { state: seed * 131 + 9 }
+    let walked: u64 = 0
+    for _ in 0..40 {
+        let p = random_plan(mut d)
+        // Only one time a day, so the walk can go by days.
+        let day_text = p.text[p.text.find(" ") ?? 0 ..]
+        let tail = day_text[1 ..]
+        let text = "0 0${tail[tail.find(" ") ?? 0 ..]}"
+        let parsed: Option<Schedule> = try { .Some(parse(text)?) } catch { e => {
+            assert e.kind == .NeverRuns
+            .None
+        } }
+        let .Some(s) = parsed else { continue }
+        let first = 10_000 + roll(mut d, 20_000).to_i64()
+        let t = first * DAY - 1
+        let back: Vec<i64> = []
+        for day in first..first + 4383 {
+            if !plan_day(p, std.time.civil_from_days(day)) { continue }
+            let next = s.next(t)
+            std.test.assert_eq(text, iso(next), iso(.Some(day * DAY)))
+            t = day * DAY
+            back.push(t)
+        }
+        let i = back.len()
+        let b = (first + 4383) * DAY
+        while i > 0 {
+            i -= 1
+            assert s.prev(b) == .Some(back[i])
+            b = back[i]
+            walked += 1
+        }
+    }
+    assert walked > 1000
+}
+
+test "seconds agree with a walk over every second" (seed: u64) {
+    let d = Dice { state: seed * 31 + 3 }
+    for _ in 0..40 {
+        let p = Plan {}
+        add_field(mut p, mut d, 0, 59, 0)
+        add_field(mut p, mut d, 0, 59, 1)
+        let s = parse("${p.text} * * * *")?
+        let start = roll(mut d, 2_000_000_000).to_i64()
+        let expected = s.next(start - 1)
+        for t in start..start + 4000 {
+            let u = t.to_u64()
+            if !p.sets[0][u % 60] || !p.sets[1][u / 60 % 60] { continue }
+            assert expected == .Some(t) && s.prev(t + 1) == .Some(t)
+            expected = s.next(t)
+        }
+    }
+}
+
+test "time zones are read from their POSIX form" {
+    let berlin = Zone.parse(BERLIN)?
+    assert berlin.has_summer_time() && berlin.offset_at(at("2026-01-01T00:00:00")?) == 3600
+    assert berlin.offset_at(at("2026-03-29T00:59:59")?) == 3600
+    assert berlin.offset_at(at("2026-03-29T01:00:00")?) == 7200
+    assert berlin.offset_at(at("2026-10-25T00:59:59")?) == 7200
+    assert berlin.offset_at(at("2026-10-25T01:00:00")?) == 3600
+    let york = Zone.parse(NEW_YORK)?
+    assert york.offset_at(at("2026-03-08T06:59:59")?) == -18000
+    assert york.offset_at(at("2026-03-08T07:00:00")?) == -14400
+    assert york.offset_at(at("2026-11-01T05:59:59")?) == -14400
+    assert york.offset_at(at("2026-11-01T06:00:00")?) == -18000
+    // Southern summer goes over the new year.
+    let sydney = Zone.parse("AEST-10AEDT,M10.1.0,M4.1.0/3")?
+    assert sydney.offset_at(at("2026-01-01T00:00:00")?) == 39600
+    assert sydney.offset_at(at("2026-07-01T00:00:00")?) == 36000
+    assert Zone.parse("<+0545>-5:45")? == Zone.fixed(20_700)
+    assert Zone.parse("UTC0")? == Zone.utc()
+    // Half an hour of daylight saving, and changes outside the day they are named for.
+    let howe = Zone.parse("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0")?
+    assert howe.offset_at(at("2026-01-01T00:00:00")?) == 39600 && howe.offset_at(at("2026-06-01T00:00:00")?) == 37800
+    let israel = Zone.parse("IST-2IDT,M3.4.4/26,M10.5.0")?
+    assert israel.offset_at(at("2026-03-26T23:59:59")?) == 7200 && israel.offset_at(at("2026-03-27T00:00:00")?) == 10800
+    let nuuk = Zone.parse("<-02>2<-01>,M3.5.0/-1,M10.5.0/0")?
+    assert nuuk.offset_at(at("2026-03-29T00:59:59")?) == -7200 && nuuk.offset_at(at("2026-03-29T01:00:00")?) == -3600
+    // Irish winter time is written as negative daylight saving.
+    let dublin = Zone.parse("IST-1GMT0,M10.5.0,M3.5.0/1")?
+    assert dublin.offset_at(at("2026-01-01T00:00:00")?) == 0 && dublin.offset_at(at("2026-07-01T00:00:00")?) == 3600
+    assert "${berlin.local(at("2026-07-01T10:00:00")?)}" == "2026-07-01T12:00:00"
+    for bad in ["", "X", "CET", "CET-1CEST", "CET-25", "CET-1CEST,J60,J300", "CET-1CEST,M3.5.0", "CET-1CEST,M13.5.0,M10.5.0",
+        "CET-1CEST,M3.6.0,M10.5.0", "CET-1CEST,M3.5.7,M10.5.0", "CET-1CEST,M3.5.0,M10.5.0/3x", "CET-1CEST,M3.5.0,M4.1.0",
+        "<CET-1", "CET-1:", "CET-24:30", "CET-1CEST,M3.5.0/168,M10.5.0"] {
+        assert zone_refusal(bad).starts_with("time zone, column ")
+    }
+}
+
+test "fixed hours run once a day through clock changes" {
+    let berlin = Zone.parse(BERLIN)?
+    let s = parse("30 2 * * *")?
+    // On 29 March 02:30 does not exist: it runs at 03:00, when the clocks change.
+    let runs = s.runs_in(at("2026-03-27T12:00:00")?, berlin)
+    let got = [iso(runs.next()) for _ in 0..3]
+    assert join(got, "and") == "2026-03-28T01:30:00, 2026-03-29T01:00:00 and 2026-03-30T00:30:00"
+    // On 25 October it exists twice: only the first counts.
+    runs = s.runs_in(at("2026-10-24T12:00:00")?, berlin)
+    got = [iso(runs.next()) for _ in 0..2]
+    assert join(got, "and") == "2026-10-25T00:30:00 and 2026-10-26T01:30:00"
+    assert iso(runs.prev()) == "2026-10-25T00:30:00"
+    assert s.matches_in(at("2026-10-25T00:30:00")?, berlin) && !s.matches_in(at("2026-10-25T01:30:00")?, berlin)
+}
+
+test "hourly schedules follow real time through clock changes" {
+    let berlin = Zone.parse(BERLIN)?
+    let s = parse("30 * * * *")?
+    for start in ["2026-03-28T20:30:00", "2026-10-24T20:30:00"] {
+        let t = at(start)?
+        let runs = s.runs_in(t, berlin)
+        for i in 1i64..10 { assert runs.next() == .Some(t + i * 3600) }
+    }
+}
+
+test "zones agree with a walk over every minute" (seed: u64) {
+    let d = Dice { state: seed * 991 + 1 }
+    let asked: u64 = 0
+    let names = [BERLIN, NEW_YORK, "AEST-10AEDT,M10.1.0,M4.1.0/3", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", "IST-1GMT0,M10.5.0,M3.5.0/1", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"]
+    for name in names {
+        let zone = Zone.parse(name)?
+        for _ in 0..6 {
+            let year = 2000 + roll(mut d, 90).to_i32()
+            let change = change_at(zone, year, roll(mut d, 2) == 0)
+            let first = change / 60 - 3000 + roll(mut d, 2000).to_i64()
+            let hours = if roll(mut d, 3) == 0 { "*" } else { "${roll(mut d, 5)},${roll(mut d, 5)},23" }
+            let text = "*/${1 + roll(mut d, 59)} $hours * * ${if roll(mut d, 2) == 0 { "*" } else { "SUN,MON" }}"
+            let s = parse(text)?
+            let once = names_hours(s)
+            let want: Vec<i64> = []
+            // The latest local minute so far. A clock set back repeats what is not after it.
+            let seen = first + zone.offset_at(first * 60 - 60) / 60 - 1
+            let skip = 200
+            for m in first..first + 5000 {
+                let local = m + zone.offset_at(m * 60) / 60
+                let run = false
+                if once {
+                    for x in seen + 1..local + 1 { if s.matches(x * 60) { run = true } }
+                } else {
+                    run = s.matches(local * 60)
+                }
+                seen = std.num.max(seen, local)
+                // The walk does not know the past when it starts, so it warms up first.
+                if run && m >= first + skip { want.push(m * 60) }
+            }
+            let runs = s.runs_in((first + skip) * 60 - 1, zone)
+            for t in want { std.test.assert_eq("$text $name", iso(runs.next()), iso(.Some(t))) }
+            assert !(runs.next() is .Some(t) && t < (first + 5000) * 60)
+            runs = s.runs_in((first + 5000) * 60, zone)
+            let i = want.len()
+            while i > 0 {
+                i -= 1
+                std.test.assert_eq("back $text $name", iso(runs.prev()), iso(.Some(want[i])))
+            }
+            // From any moment, also one within a repeated hour.
+            for _ in 0..200 {
+                let t = (first + skip) * 60 + roll(mut d, 280_000).to_i64()
+                let before: Option<i64> = .None
+                let after: Option<i64> = .None
+                for w in want {
+                    if w < t { before = .Some(w) }
+                    if w > t && after is .None { after = .Some(w) }
+                }
+                if after is .Some(_) { assert s.next_in(t, zone) == after }
+                if before is .Some(_) { assert s.prev_in(t, zone) == before }
+                asked += 1
+            }
+        }
+    }
+}
+
+test "rare runs in a zone match the plain calendar" {
+    let berlin = Zone.parse(BERLIN)?
+    let leap = parse("0 12 29 2 *")?
+    assert iso(leap.next_in(at("2026-01-15T00:00:00")?, berlin)) == "2028-02-29T11:00:00"
+    assert iso(leap.prev_in(at("2026-01-15T00:00:00")?, berlin)) == "2024-02-29T11:00:00"
+    // A run that falls into the change itself, years away: 29 March is a Sunday in 2026 and 2037.
+    let gap = parse("30 2 */28 3 SUN#5")?
+    assert iso(gap.next_in(at("2026-04-01T00:00:00")?, berlin)) == "2037-03-29T01:00:00"
+    assert iso(gap.prev_in(at("2037-03-29T01:00:00")?, berlin)) == "2026-03-29T01:00:00"
+}
+
+test "intervals count from their start" {
+    let s = Schedule.every(3600).anchored(at("2026-01-01T00:10:00")?)
+    assert iso(s.next(at("2026-01-01T00:10:00")?)) == "2026-01-01T01:10:00"
+    assert iso(s.next(at("2025-12-31T00:00:00")?)) == "2025-12-31T00:10:00"
+    assert s.matches(at("2026-05-01T07:10:00")?) && s.is_interval()
+    let plain = parse("* * * * *")?
+    assert plain.anchored(5) == plain && !plain.is_interval()
+}
+
+test "finding runs does not allocate" {
+    let berlin = Zone.parse(BERLIN)?
+    let s = parse("*/7 3 LW * TUE#2")?
+    let before = std.perf.heap_allocs()
+    let again = parse("*/7 3 LW * TUE#2")?
+    let runs = again.runs_in(0, berlin)
+    let sum: i64 = 0
+    for _ in 0..1000 { sum += runs.next() ?? 0 }
+    for _ in 0..1000 { sum -= runs.prev() ?? 0 }
+    assert std.perf.heap_allocs() == before
+    assert again == s && sum > 0
+}
